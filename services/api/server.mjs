@@ -12,7 +12,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { createServerPersistenceAdapter, createServerPersistenceHealth } from "./persistence/server-adapter-glue.mjs";
-import { createAccessContext, createAccessHealth } from "./security/access-context.mjs";
+import { createAccessContext } from "./security/access-context.mjs";
 import { createSignedSessionManager } from "./security/signed-session.mjs";
 import { createRoleNavigation, recordNavigationAudit } from "./security/navigation-rbac.mjs";
 import { createInviteUserManager } from "./security/invite-users.mjs";
@@ -22,9 +22,14 @@ import { createTenantOnboardingManager } from "./security/tenant-onboarding.mjs"
 import { createTenantUserManagement } from "./security/tenant-user-management.mjs";
 import { createStudentManagement } from "./security/student-management.mjs";
 import { createWorkoutPrescriptionManager } from "./security/workout-prescription.mjs";
-import { createWorkoutExecutionManager } from "./security/workout-execution.mjs";
+import { createWorkoutExecutionManager, buildWorkoutActionBinding, WORKOUT_ACTION_IDS } from "./security/workout-execution.mjs";
+import { createExecutionKernelRuntime, resolveExecutionIdempotencyKey } from "./security/execution-kernel-runtime.mjs";
+import { buildExecutionNextBestAction } from "./security/execution-next-best-action.mjs";
+import { attachDecisionEvidence, outcomeForExecutionAction, terminalDecisionState } from "./security/decision-intelligence.mjs";
 import { createWorkoutSetSyncManager } from "./security/workout-set-sync.mjs";
 import { createStudentEvolutionManager } from "./security/student-evolution.mjs";
+import { createAthlete360Manager } from "./security/athlete-360.mjs";
+import { createAssessmentManager } from "./security/assessments-anamnesis.mjs";
 import { createAgentAssistantManager } from "./security/agent-assistant.mjs";
 import { createOpenSourceCapabilityManager } from "./security/open-source-capabilities.mjs";
 import { createEvidenceCoachManager } from "./security/evidence-coach.mjs";
@@ -62,12 +67,159 @@ const tenantOnboardingManager = createTenantOnboardingManager(process.env, sessi
 const tenantUserManagement = createTenantUserManagement(process.env, sessionManager);
 const studentManagement = createStudentManagement(process.env);
 const workoutPrescriptionManager = createWorkoutPrescriptionManager(process.env);
-const workoutExecutionManager = createWorkoutExecutionManager(process.env);
+const executionKernelRuntime = createExecutionKernelRuntime(process.env);
+const workoutExecutionManager = createWorkoutExecutionManager(process.env, { executionKernel: executionKernelRuntime });
+function executionProposalId(req) {
+  const value = String(req?.headers?.["x-fitcore-proposal-id"] || "").trim();
+  if (!value) return "";
+  if (!/^nba_[0-9a-f]{32}$/.test(value)) {
+    const error = new Error("execution_decision_invalid");
+    error.statusCode = 400;
+    throw error;
+  }
+  return value;
+}
+function validateExecutionDecision(context, req, actionId, resourceId) {
+  const proposalId = executionProposalId(req);
+  if (!proposalId) return "";
+  const decision = executionKernelRuntime.validateDecision(context, { proposalId, actionId, resourceId });
+  if (decision?.state === "accepted") {
+    executionKernelRuntime.transitionDecision(context, {
+      proposalId,
+      state: "executing",
+      reasonCode: "accepted_for_execution",
+    });
+  }
+  return proposalId;
+}
+function linkExecutionDecision(context, proposalId, result, actionId) {
+  if (!proposalId || !result?.execution_kernel) return;
+  const succeeded = result.execution_kernel.state === "succeeded";
+  executionKernelRuntime.transitionDecision(context, {
+    proposalId,
+    state: succeeded ? "settled" : "failed",
+    executionId: result.execution_kernel.execution_id || null,
+    traceId: result.execution_kernel.trace_id || null,
+    reasonCode: succeeded ? "execution_settled" : "execution_failed",
+  });
+  const outcome = outcomeForExecutionAction(actionId, succeeded);
+  executionKernelRuntime.recordDecisionOutcome(context, {
+    proposalId,
+    outcomeCode: outcome.outcome_code,
+    metricName: outcome.metric_name,
+    metricValue: outcome.metric_value,
+    windowHours: outcome.window_hours,
+  });
+}
+function executeDecisionBound(context, proposalId, actionId, execute) {
+  try {
+    const result = execute();
+    linkExecutionDecision(context, proposalId, result, actionId);
+    return result;
+  } catch (error) {
+    if (proposalId) {
+      try {
+        executionKernelRuntime.transitionDecision(context, {
+          proposalId,
+          state: "failed",
+          reasonCode: "execution_threw",
+        });
+        const outcome = outcomeForExecutionAction(actionId, false);
+        executionKernelRuntime.recordDecisionOutcome(context, {
+          proposalId,
+          outcomeCode: outcome.outcome_code,
+          metricName: outcome.metric_name,
+          metricValue: outcome.metric_value,
+          windowHours: outcome.window_hours,
+        });
+      } catch (decisionError) {
+        console.error("[fitcore:decision:failure-link]", {
+          proposal_id: proposalId,
+          error: decisionError instanceof Error ? decisionError.message : String(decisionError),
+        });
+      }
+    }
+    throw error;
+  }
+}
+function runExecutionRemediation(context, remediationId, input = {}, dryRun = false) {
+  const actionId = String(input?.action_id || "").trim();
+  let binding;
+  let effect;
+  let reconcile;
+  let resourceId;
+
+  if (actionId === WORKOUT_ACTION_IDS.START) {
+    binding = buildWorkoutActionBinding(actionId, { input });
+    effect = (capability) => workoutExecutionManager.startExecution(context, input, { capability });
+    reconcile = ({ executionId }) => workoutExecutionManager.reconcileAction(
+      context, actionId, binding, { executionId },
+    );
+    resourceId = (result) => result.execution?.id;
+  } else if (actionId === WORKOUT_ACTION_IDS.EXERCISE_COMPLETE) {
+    const executionId = String(input?.execution_id || "");
+    const index = Number(input?.index || 0);
+    binding = buildWorkoutActionBinding(actionId, { id: executionId, index, input });
+    effect = (capability) => workoutExecutionManager.markExerciseDone(
+      context, executionId, index, input, { capability },
+    );
+    reconcile = ({ executionId: kernelExecutionId }) => workoutExecutionManager.reconcileAction(
+      context, actionId, binding, { executionId: kernelExecutionId },
+    );
+    resourceId = (result) => result.execution?.id;
+  } else if (actionId === WORKOUT_ACTION_IDS.FINISH) {
+    const executionId = String(input?.execution_id || "");
+    binding = buildWorkoutActionBinding(actionId, { id: executionId, input });
+    effect = (capability) => workoutExecutionManager.finishExecution(
+      context, executionId, input, { capability },
+    );
+    reconcile = ({ executionId: kernelExecutionId }) => workoutExecutionManager.reconcileAction(
+      context, actionId, binding, { executionId: kernelExecutionId },
+    );
+    resourceId = (result) => result.execution?.id;
+  } else {
+    const error = new Error("execution_remediation_action_invalid");
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const preview = executionKernelRuntime.remediationPreview(context, { remediationId, binding });
+  if (preview.action_id !== actionId) {
+    const error = new Error("execution_remediation_binding_conflict");
+    error.statusCode = 409;
+    throw error;
+  }
+  if (dryRun) {
+    return {
+      ok: true,
+      mvp: "Execution Remediation",
+      dry_run: true,
+      mutationPerformed: false,
+      remediation: preview,
+      safety: {
+        capability_exposed: false,
+        payload_persisted: false,
+        side_effect_authority: "execution-kernel",
+      },
+    };
+  }
+
+  return executionKernelRuntime.retryRemediation(context, {
+    remediationId,
+    binding,
+    effect,
+    reconcile,
+    resourceId,
+  });
+}
+
 const workoutSetSyncManager = createWorkoutSetSyncManager(process.env);
 const studentEvolutionManager = createStudentEvolutionManager(process.env);
+const assessmentManager = createAssessmentManager(process.env);
+const athlete360Manager = createAthlete360Manager(process.env, assessmentManager);
 const agentAssistantManager = createAgentAssistantManager(process.env);
 const openSourceCapabilityManager = createOpenSourceCapabilityManager(process.env);
-const evidenceCoachManager = createEvidenceCoachManager(process.env, studentEvolutionManager);
+const evidenceCoachManager = createEvidenceCoachManager(process.env, studentEvolutionManager, assessmentManager);
 const guidedSetupManager = createGuidedSetupManager(process.env);
 const roleDashboardManager = createRoleDashboardManager(process.env, { tenantUserManagement, studentManagement, workoutPrescriptionManager, workoutExecutionManager, studentEvolutionManager, agentAssistantManager, guidedSetupManager });
 const platformOwnerManager = createPlatformOwnerManager(process.env, sessionManager);
@@ -1042,122 +1194,23 @@ const server = createServer(async (req, res) => {
 
     if (url.pathname === "/api/health") {
       const persistence = createServerPersistenceHealth(persistenceAdapter);
-      const access = createAccessHealth(accessContext);
-      const catalogExists = existsSync(catalogPath);
-      const checkins = readCheckins();
-      const reviews = readProfessorReviews();
-      return sendJson(res, 200, {
-        ok: true,
-        servico: "fitcore-api",
-        api: "api-propria",
-        persistence,
-        access,
-        mvp_09: {
-          persistence_adapter: true,
-          active_store: persistence.active_store,
-          fallback_seguro: persistence.fallback_seguro,
+      const databaseReady = persistence.active_store === "PostgresStore"
+        && Boolean(persistence.postgres?.ready);
+      const authReady = Boolean(
+        sessionManager.signedMode
+        && credentialAuthManager.enabled
+        && authHardeningManager.enabled
+        && !authHardeningManager.demoLoginEnabled
+      );
+      const ready = databaseReady && authReady;
+      return sendJson(res, ready ? 200 : 503, {
+        ok: ready,
+        service: "fitcore-api",
+        release_sha: process.env.FITCORE_RELEASE_SHA || null,
+        checks: {
+          database: databaseReady ? "ok" : "error",
+          auth: authReady ? "ok" : "error",
         },
-        mvp_10: {
-          postgres_store_controlado: true,
-          active_store: persistence.active_store,
-          database_configured: persistence.database_configured,
-          postgres_ready: Boolean(persistence.postgres?.ready),
-          activation_requested: Boolean(persistence.postgres?.activation_requested),
-          fallback_seguro: persistence.fallback_seguro,
-        },
-        mvp_14: {
-          auth_rbac_foundation: true,
-          tenant_slug: access.tenant_slug,
-          actor_role: access.actor_role,
-          enforcement: access.enforcement,
-          login_real: false,
-        },
-        mvp_15: {
-          signed_session: sessionManager.signedMode,
-          tenant_slug: accessContext.tenant_slug,
-          actor_role: accessContext.actor_role,
-          session_signed: Boolean(accessContext.session_signed),
-          role_from_db: Boolean(accessContext.role_from_db),
-          headers_trusted: Boolean(accessContext.headers_trusted),
-          rollback_soft: "bash infra/scripts/rollback-mvp-15-soft-auth.sh",
-        },
-        mvp_17: {
-          role_navigation: true,
-          actor_role: accessContext.actor_role,
-          role_from_db: Boolean(accessContext.role_from_db),
-          headers_trusted: Boolean(accessContext.headers_trusted),
-          audit: "navigation/menu_resolvido",
-        },
-        mvp_19: {
-          credential_login: credentialAuthManager.enabled,
-          invite_not_only_entry: true,
-          demo_replacement_ready: true,
-          recovery_and_revocation: true,
-          audit: "auth/credential_events",
-        },
-        mvp_20: {
-          auth_hardening: authHardeningManager.enabled,
-          demo_login_enabled: authHardeningManager.demoLoginEnabled,
-          rate_limit: "ip_hash+user_agent_hash+acao",
-          logs: "fitcore_security_events",
-        },
-        mvp_22: {
-          tenant_user_management: tenantUserManagement.enabled,
-          tenant_slug: accessContext.tenant_slug,
-          actor_role: accessContext.actor_role,
-          cross_tenant_block: true,
-          next_ready_frontend: true,
-        },
-        mvp_23: {
-          student_management: studentManagement.enabled,
-          tenant_scoped: true,
-          student_entity_complete: true,
-          cross_tenant_block: true,
-        },
-        mvp_26: { student_evolution: studentEvolutionManager.enabled, history: true, average_effort: true, weekly_frequency: true, professor_dashboard: true },
-        mvp_32: { agent_assistant: agentAssistantManager.enabled, exercise_media_cards: true, premium_workspace: true, tenant_scoped: true },
-        mvp_33: { evidence_first_coach: evidenceCoachManager.enabled, evidence_only: true, human_review: true, medical_autonomy: false, next_route: "/coach" },
-        mvp_37: { role_dashboard: roleDashboardManager.enabled, consolidated_endpoint: true, next_route: "/dashboard" },
-        mvp_31: { guided_setup: guidedSetupManager.enabled, progress_saved_by_tenant: true, next_route: "/setup" },
-        mvp_24: {
-          workout_prescription: workoutPrescriptionManager.enabled,
-          student_bound: true,
-          professor_review_required: true,
-          aluno_own_workouts_only: true,
-          tenant_scoped: true,
-        },
-        mvp_21: {
-          tenant_onboarding: tenantOnboardingManager.enabled,
-          demo_is_no_longer_only_flow: true,
-          current_tenant_slug: accessContext.tenant_slug,
-          actor_role: accessContext.actor_role,
-        },
-        mvp_18: {
-          user_invites: true,
-          actor_role: accessContext.actor_role,
-          session_signed: Boolean(accessContext.session_signed),
-          role_from_db: Boolean(accessContext.role_from_db),
-          demo_login_required_for_invited_users: false,
-        },
-        catalogo_existe: catalogExists,
-        catalogo_carregado: Boolean(catalogCache),
-        catalogo_carregado_em: catalogLoadedAt,
-        mvp_01: {
-          aluno_treino: true,
-          registros: readMvpRecords().length,
-        },
-        mvp_02: {
-          checkin_treino: true,
-          registros: checkins.length,
-          resumo: checkinSummary(checkins),
-        },
-        mvp_03: {
-          painel_professor: true,
-          registros: reviews.length,
-          resumo: reviewSummary(reviews),
-        },
-        motor_fitness_interno: wgerInternalUrl,
-        politica_midia: "uso_textual_autorizado",
       });
     }
 
@@ -1573,7 +1626,176 @@ const server = createServer(async (req, res) => {
 
     if (url.pathname === "/api/mvp-25/status") {
       if (req.method !== "GET") return sendMethodNotAllowed(res);
-      return sendJson(res, 200, workoutExecutionManager.status(accessContext));
+      return sendJson(res, 200, {
+        ...workoutExecutionManager.status(accessContext),
+        execution_kernel: executionKernelRuntime.status(),
+      });
+    }
+
+    if (url.pathname === "/api/mvp-25/analytics") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res);
+      const role = String(accessContext?.actor_role || "").trim().toLowerCase();
+      if (!["gestor", "professor"].includes(role)) {
+        return sendJson(res, 403, { erro: "execution_analytics_forbidden", mensagem: "Analytics operacional disponível para gestor e professor." });
+      }
+      const windowHours = url.searchParams.get("window_hours") || 168;
+      const analytics = executionKernelRuntime.analytics(accessContext, windowHours);
+      const decisionIntelligence = executionKernelRuntime.decisionIntelligence(accessContext, Math.max(Number(windowHours) || 168, 720));
+      const executionRemediation = executionKernelRuntime.remediationDashboard(accessContext, Math.max(Number(windowHours) || 168, 168));
+      return sendJson(res, 200, {
+        ok: true,
+        mvp: "Execution Analytics",
+        tenant_scoped: true,
+        analytics,
+        decision_intelligence: decisionIntelligence,
+        execution_remediation: executionRemediation,
+      });
+    }
+
+    if (url.pathname === "/api/mvp-25/remediation") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res);
+      const role = String(accessContext?.actor_role || "").trim().toLowerCase();
+      if (!["gestor", "professor"].includes(role)) {
+        return sendJson(res, 403, { erro: "execution_remediation_forbidden", mensagem: "Remediation operacional disponível para gestor e professor." });
+      }
+      const remediation = executionKernelRuntime.remediationDashboard(accessContext, url.searchParams.get("window_hours") || 168);
+      return sendJson(res, 200, {
+        ok: true,
+        mvp: "Execution Remediation",
+        tenant_scoped: true,
+        remediation,
+        safety: {
+          capability_exposed: false,
+          payload_persisted: false,
+          side_effect_authority: "execution-kernel",
+        },
+      });
+    }
+
+    const remediationActionMatch = url.pathname.match(/^\/api\/mvp-25\/remediation\/(rem_[0-9a-f]{32})\/(ready|dismiss)$/);
+    if (remediationActionMatch) {
+      if (req.method !== "POST") return sendMethodNotAllowed(res);
+      const role = String(accessContext?.actor_role || "").trim().toLowerCase();
+      if (role !== "gestor") {
+        return sendJson(res, 403, { erro: "execution_remediation_operator_forbidden", mensagem: "Somente gestor pode alterar a fila de remediation." });
+      }
+      const [, remediationId, command] = remediationActionMatch;
+      const input = await readJsonBody(req);
+      const remediation = executionKernelRuntime.remediationAction(accessContext, {
+        remediationId,
+        action: command === "ready" ? "mark_ready" : "dismiss",
+        reasonCode: String(input?.reason_code || (command === "ready" ? "operator_ready" : "operator_dismissed")),
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        mvp: "Execution Remediation",
+        remediation,
+        safety: { capability_exposed: false, side_effect_authority: "execution-kernel" },
+      });
+    }
+
+    const remediationRetryMatch = url.pathname.match(/^\/api\/mvp-25\/remediation\/(rem_[0-9a-f]{32})\/retry$/);
+    if (remediationRetryMatch) {
+      if (req.method !== "POST") return sendMethodNotAllowed(res);
+      const input = await readJsonBody(req);
+      const dryRun = url.searchParams.get("mode") === "dry_run" || url.searchParams.get("dry_run") === "true";
+      const result = runExecutionRemediation(accessContext, remediationRetryMatch[1], input, dryRun);
+      if (result?.guard && !result.guard.allowed) {
+        return sendJson(res, result.guard.statusCode, {
+          ...result.guard.response,
+          execution_kernel: result.execution_kernel,
+        });
+      }
+      return sendJson(res, dryRun ? 200 : 202, result);
+    }
+
+    if (url.pathname === "/api/mvp-25/analytics/decision-intelligence") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res);
+      const role = String(accessContext?.actor_role || "").trim().toLowerCase();
+      if (!["gestor", "professor"].includes(role)) {
+        return sendJson(res, 403, { erro: "decision_intelligence_forbidden", mensagem: "Decision Intelligence disponível para gestor e professor." });
+      }
+      const intelligence = executionKernelRuntime.decisionIntelligence(accessContext, url.searchParams.get("window_hours") || 720);
+      return sendJson(res, 200, { ok: true, mvp: "Decision Intelligence", tenant_scoped: true, intelligence });
+    }
+
+    const decisionActionMatch = url.pathname.match(/^\/api\/mvp-25\/analytics\/decisions\/(nba_[0-9a-f]{32})\/(accept|reject)$/);
+    if (decisionActionMatch) {
+      if (req.method !== "POST") return sendMethodNotAllowed(res);
+      const [, proposalId, action] = decisionActionMatch;
+      const decision = executionKernelRuntime.transitionDecision(accessContext, {
+        proposalId,
+        state: action === "accept" ? "accepted" : "rejected",
+        reasonCode: action === "accept" ? "user_accepted" : "user_rejected",
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        mvp: "Decision Intelligence",
+        decision: {
+          proposal_id: decision?.proposal_id,
+          state: decision?.state,
+          accepted_at: decision?.accepted_at || null,
+          rejected_at: decision?.rejected_at || null,
+        },
+        safety: { capability_exposed: false, side_effect_authority: "execution-kernel" },
+      });
+    }
+
+    if (url.pathname === "/api/mvp-25/analytics/next-best-action") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res);
+      const role = String(accessContext?.actor_role || "").trim().toLowerCase();
+      const ownOnly = role === "aluno";
+      const prescriptionsResult = workoutPrescriptionManager.listPrescriptions(
+        accessContext,
+        new URL("http://fitcore.local/api/mvp-24/prescriptions?status=aprovado&limit=60"),
+        ownOnly,
+      );
+      if (prescriptionsResult.guard && !prescriptionsResult.guard.allowed) {
+        return sendJson(res, prescriptionsResult.guard.statusCode, prescriptionsResult.guard.response);
+      }
+      const executionsResult = workoutExecutionManager.listExecutions(
+        accessContext,
+        new URL("http://fitcore.local/api/mvp-25/executions?limit=80"),
+        ownOnly,
+      );
+      if (executionsResult.guard && !executionsResult.guard.allowed) {
+        return sendJson(res, executionsResult.guard.statusCode, executionsResult.guard.response);
+      }
+      const analytics = ["gestor", "professor"].includes(role)
+        ? executionKernelRuntime.analytics(accessContext, 168)
+        : { summary: {}, alerts: [], recent: [] };
+      const intelligence = executionKernelRuntime.decisionIntelligence(accessContext, 720);
+      const proposal = attachDecisionEvidence(buildExecutionNextBestAction({
+        context: accessContext,
+        analytics,
+        prescriptions: prescriptionsResult.prescriptions || prescriptionsResult.workouts || [],
+        executions: executionsResult.executions || [],
+      }), intelligence);
+      if (!proposal) {
+        return sendJson(res, 200, { ok: true, mvp: "Execution Next Best Action", proposal: null, reason: "no_action_required" });
+      }
+      const decision = executionKernelRuntime.recordDecision(accessContext, proposal);
+      if (terminalDecisionState(decision?.state)) {
+        return sendJson(res, 200, {
+          ok: true,
+          mvp: "Execution Next Best Action",
+          proposal: null,
+          reason: "proposal_terminal_for_current_evidence",
+          decision_state: decision?.state || null,
+        });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        mvp: "Execution Next Best Action",
+        proposal: { ...proposal, audit_state: decision?.state || "proposed" },
+        safety: {
+          proposal_only: true,
+          accept_required: true,
+          capability_exposed: false,
+          direct_database_access: false,
+          side_effect_authority: "execution-kernel",
+        },
+      });
     }
 
     if (url.pathname === "/api/mvp-25/executions") {
@@ -1593,8 +1815,37 @@ const server = createServer(async (req, res) => {
     if (url.pathname === "/api/mvp-25/executions/start") {
       if (req.method !== "POST") return sendMethodNotAllowed(res);
       const input = await readJsonBody(req);
-      const result = workoutExecutionManager.startExecution(accessContext, input);
-      if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, result.guard.response);
+      const actionId = WORKOUT_ACTION_IDS.START;
+      const binding = buildWorkoutActionBinding(actionId, { input });
+      const dryRun = url.searchParams.get("mode") === "dry_run" || url.searchParams.get("dry_run") === "true";
+      if (dryRun) {
+        const validation = workoutExecutionManager.validateAction(accessContext, actionId, binding);
+        if (validation.guard && !validation.guard.allowed) return sendJson(res, validation.guard.statusCode, validation.guard.response);
+        return sendJson(res, 200, executionKernelRuntime.dryRun(accessContext, {
+          actionId,
+          binding,
+          summary: validation.summary,
+        }));
+      }
+      const proposalId = validateExecutionDecision(accessContext, req, actionId, binding.workout_id);
+      const result = executeDecisionBound(accessContext, proposalId, actionId, () => executionKernelRuntime.execute(accessContext, {
+        actionId,
+        idempotencyKey: resolveExecutionIdempotencyKey(req),
+        binding,
+        effect: (capability) => workoutExecutionManager.startExecution(accessContext, input, { capability }),
+        replay: (resourceId) => {
+          const replayed = workoutExecutionManager.getExecution(accessContext, resourceId);
+          return replayed.guard ? replayed : { ...replayed, started: true };
+        },
+        reconcile: ({ executionId }) => workoutExecutionManager.reconcileAction(
+          accessContext, actionId, binding, { executionId },
+        ),
+        resourceId: (effectResult) => effectResult.execution?.id,
+      }));
+      if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, {
+        ...result.guard.response,
+        execution_kernel: result.execution_kernel,
+      });
       return sendJson(res, 201, result);
     }
 
@@ -1602,8 +1853,39 @@ const server = createServer(async (req, res) => {
     if (mvp25ExerciseDoneMatch) {
       if (req.method !== "POST" && req.method !== "PATCH") return sendMethodNotAllowed(res);
       const input = await readJsonBody(req);
-      const result = workoutExecutionManager.markExerciseDone(accessContext, decodeURIComponent(mvp25ExerciseDoneMatch[1]), mvp25ExerciseDoneMatch[2], input);
-      if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, result.guard.response);
+      const executionId = decodeURIComponent(mvp25ExerciseDoneMatch[1]);
+      const exerciseIndex = mvp25ExerciseDoneMatch[2];
+      const actionId = WORKOUT_ACTION_IDS.EXERCISE_COMPLETE;
+      const binding = buildWorkoutActionBinding(actionId, { id: executionId, index: exerciseIndex, input });
+      const dryRun = url.searchParams.get("mode") === "dry_run" || url.searchParams.get("dry_run") === "true";
+      if (dryRun) {
+        const validation = workoutExecutionManager.validateAction(accessContext, actionId, binding);
+        if (validation.guard && !validation.guard.allowed) return sendJson(res, validation.guard.statusCode, validation.guard.response);
+        return sendJson(res, 200, executionKernelRuntime.dryRun(accessContext, {
+          actionId,
+          binding,
+          summary: validation.summary,
+        }));
+      }
+      const proposalId = validateExecutionDecision(accessContext, req, actionId, executionId);
+      const result = executeDecisionBound(accessContext, proposalId, actionId, () => executionKernelRuntime.execute(accessContext, {
+        actionId,
+        idempotencyKey: resolveExecutionIdempotencyKey(req),
+        binding,
+        effect: (capability) => workoutExecutionManager.markExerciseDone(accessContext, executionId, exerciseIndex, input, { capability }),
+        replay: (resourceId) => {
+          const replayed = workoutExecutionManager.getExecution(accessContext, resourceId);
+          return replayed.guard ? replayed : { ...replayed, exercise_done: true, index: binding.index };
+        },
+        reconcile: ({ executionId: kernelExecutionId }) => workoutExecutionManager.reconcileAction(
+          accessContext, actionId, binding, { executionId: kernelExecutionId },
+        ),
+        resourceId: (effectResult) => effectResult.execution?.id,
+      }));
+      if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, {
+        ...result.guard.response,
+        execution_kernel: result.execution_kernel,
+      });
       return sendJson(res, 200, result);
     }
 
@@ -1611,8 +1893,38 @@ const server = createServer(async (req, res) => {
     if (mvp25FinishMatch) {
       if (req.method !== "POST" && req.method !== "PATCH") return sendMethodNotAllowed(res);
       const input = await readJsonBody(req);
-      const result = workoutExecutionManager.finishExecution(accessContext, decodeURIComponent(mvp25FinishMatch[1]), input);
-      if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, result.guard.response);
+      const executionId = decodeURIComponent(mvp25FinishMatch[1]);
+      const actionId = WORKOUT_ACTION_IDS.FINISH;
+      const binding = buildWorkoutActionBinding(actionId, { id: executionId, input });
+      const dryRun = url.searchParams.get("mode") === "dry_run" || url.searchParams.get("dry_run") === "true";
+      if (dryRun) {
+        const validation = workoutExecutionManager.validateAction(accessContext, actionId, binding);
+        if (validation.guard && !validation.guard.allowed) return sendJson(res, validation.guard.statusCode, validation.guard.response);
+        return sendJson(res, 200, executionKernelRuntime.dryRun(accessContext, {
+          actionId,
+          binding,
+          summary: validation.summary,
+        }));
+      }
+      const proposalId = validateExecutionDecision(accessContext, req, actionId, executionId);
+      const result = executeDecisionBound(accessContext, proposalId, actionId, () => executionKernelRuntime.execute(accessContext, {
+        actionId,
+        idempotencyKey: resolveExecutionIdempotencyKey(req),
+        binding,
+        effect: (capability) => workoutExecutionManager.finishExecution(accessContext, executionId, input, { capability }),
+        replay: (resourceId) => {
+          const replayed = workoutExecutionManager.getExecution(accessContext, resourceId);
+          return replayed.guard ? replayed : { ...replayed, finished: true };
+        },
+        reconcile: ({ executionId: kernelExecutionId }) => workoutExecutionManager.reconcileAction(
+          accessContext, actionId, binding, { executionId: kernelExecutionId },
+        ),
+        resourceId: (effectResult) => effectResult.execution?.id,
+      }));
+      if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, {
+        ...result.guard.response,
+        execution_kernel: result.execution_kernel,
+      });
       return sendJson(res, 200, result);
     }
 
@@ -1673,6 +1985,15 @@ const server = createServer(async (req, res) => {
           consentimento_lgpd: externalProviderAllowed,
         }] : [];
       }
+      const executionAnalyticsForAgent = ["gestor", "professor"].includes(actorRole)
+        ? executionKernelRuntime.analytics(accessContext, 168)
+        : null;
+      const decisionIntelligenceForAgent = ["gestor", "professor"].includes(actorRole)
+        ? executionKernelRuntime.decisionIntelligence(accessContext, 720)
+        : null;
+      const executionRemediationForAgent = ["gestor", "professor"].includes(actorRole)
+        ? executionKernelRuntime.remediationDashboard(accessContext, 168)
+        : null;
       const operationalContext = dashboardSnapshot?.guard ? {} : {
         source: dashboardSnapshot?.agent_context?.source || dashboardSnapshot?.source || "mvp37_consolidated_dashboard",
         facts: dashboardSnapshot?.agent_context?.facts || [],
@@ -1681,6 +2002,9 @@ const server = createServer(async (req, res) => {
         prescriptions: prescriptions.map((item) => ({ student_id: item.student_id, nome: item.nome_treino || item.objetivo, aluno: item.student_name || item.aluno_nome, status: item.status })),
         executions: executions.map((item) => ({ student_id: item.student_id, aluno: item.student_name || item.aluno_nome, status: item.status, esforco: item.percepcao_esforco ?? null, concluido_em: item.concluido_em || null })),
         evolution: evolutionStudents.map((item) => ({ student_id: item.student_id, aluno: item.student_name, frequencia: item.weekly_frequency, progresso: item.progress_percent, esforco: item.average_effort ?? null })),
+        execution_analytics: executionAnalyticsForAgent,
+        decision_intelligence: decisionIntelligenceForAgent,
+        execution_remediation: executionRemediationForAgent,
       };
       const result = await agentAssistantManager.ask(accessContext, { ...input, operational_context: operationalContext, external_provider_allowed: externalProviderAllowed });
       if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, result.guard.response);
@@ -1728,6 +2052,112 @@ const server = createServer(async (req, res) => {
     if (mvp33StudentCoachMatch) {
       if (req.method !== "GET") return sendMethodNotAllowed(res);
       const result = evidenceCoachManager.studentCoach(accessContext, decodeURIComponent(mvp33StudentCoachMatch[1]), url, false);
+      if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, result.guard.response);
+      return sendJson(res, 200, result);
+    }
+
+    if (url.pathname === "/api/vnext/assessments/status") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res);
+      return sendJson(res, 200, assessmentManager.status(accessContext));
+    }
+
+    if (url.pathname === "/api/vnext/assessments/me") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res);
+      const result = assessmentManager.history(accessContext, "", url.searchParams.get("limit") || 50);
+      if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, result.guard.response);
+      return sendJson(res, 200, result);
+    }
+
+    if (url.pathname === "/api/vnext/assessments/consents") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res);
+      const input = await readJsonBody(req);
+      const result = assessmentManager.recordConsent(accessContext, "", input);
+      if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, result.guard.response);
+      return sendJson(res, 201, result);
+    }
+
+    if (url.pathname === "/api/vnext/assessments/templates") {
+      if (req.method === "GET") {
+        const result = assessmentManager.listTemplates(accessContext);
+        if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, result.guard.response);
+        return sendJson(res, 200, result);
+      }
+      if (req.method === "POST") {
+        const input = await readJsonBody(req);
+        const result = assessmentManager.publishTemplate(accessContext, input);
+        if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, result.guard.response);
+        return sendJson(res, 201, result);
+      }
+      return sendMethodNotAllowed(res);
+    }
+
+    if (url.pathname === "/api/vnext/assessments/me/records") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res);
+      const input = await readJsonBody(req);
+      const result = assessmentManager.recordAssessment(accessContext, "", input);
+      if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, result.guard.response);
+      return sendJson(res, 201, result);
+    }
+
+    const assessmentStudentMatch = url.pathname.match(/^\/api\/vnext\/assessments\/students\/([^/]+)$/);
+    if (assessmentStudentMatch) {
+      if (req.method !== "GET") return sendMethodNotAllowed(res);
+      const result = assessmentManager.history(accessContext, decodeURIComponent(assessmentStudentMatch[1]), url.searchParams.get("limit") || 50);
+      if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, result.guard.response);
+      return sendJson(res, 200, result);
+    }
+
+    const assessmentStudentRecordMatch = url.pathname.match(/^\/api\/vnext\/assessments\/students\/([^/]+)\/records$/);
+    if (assessmentStudentRecordMatch) {
+      if (req.method !== "POST") return sendMethodNotAllowed(res);
+      const input = await readJsonBody(req);
+      const result = assessmentManager.recordAssessment(accessContext, decodeURIComponent(assessmentStudentRecordMatch[1]), input);
+      if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, result.guard.response);
+      return sendJson(res, 201, result);
+    }
+
+    if (url.pathname === "/api/vnext/athlete-360/status") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res);
+      return sendJson(res, 200, athlete360Manager.status(accessContext));
+    }
+
+    if (url.pathname === "/api/vnext/athlete-360/me") {
+      if (req.method !== "GET") return sendMethodNotAllowed(res);
+      const result = athlete360Manager.snapshot(accessContext, "");
+      if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, result.guard.response);
+      return sendJson(res, 200, result);
+    }
+
+    if (url.pathname === "/api/vnext/athlete-360/me/goals") {
+      if (req.method !== "POST") return sendMethodNotAllowed(res);
+      const input = await readJsonBody(req);
+      const result = athlete360Manager.createGoal(accessContext, "", input);
+      if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, result.guard.response);
+      return sendJson(res, 201, result);
+    }
+
+    const athlete360StudentMatch = url.pathname.match(/^\/api\/vnext\/athlete-360\/students\/([^/]+)$/);
+    if (athlete360StudentMatch) {
+      if (req.method !== "GET") return sendMethodNotAllowed(res);
+      const result = athlete360Manager.snapshot(accessContext, decodeURIComponent(athlete360StudentMatch[1]));
+      if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, result.guard.response);
+      return sendJson(res, 200, result);
+    }
+
+    const athlete360StudentGoalMatch = url.pathname.match(/^\/api\/vnext\/athlete-360\/students\/([^/]+)\/goals$/);
+    if (athlete360StudentGoalMatch) {
+      if (req.method !== "POST") return sendMethodNotAllowed(res);
+      const input = await readJsonBody(req);
+      const result = athlete360Manager.createGoal(accessContext, decodeURIComponent(athlete360StudentGoalMatch[1]), input);
+      if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, result.guard.response);
+      return sendJson(res, 201, result);
+    }
+
+    const athlete360GoalMatch = url.pathname.match(/^\/api\/vnext\/athlete-360\/goals\/([^/]+)$/);
+    if (athlete360GoalMatch) {
+      if (req.method !== "POST") return sendMethodNotAllowed(res);
+      const input = await readJsonBody(req);
+      const result = athlete360Manager.updateGoal(accessContext, decodeURIComponent(athlete360GoalMatch[1]), input);
       if (result.guard && !result.guard.allowed) return sendJson(res, result.guard.statusCode, result.guard.response);
       return sendJson(res, 200, result);
     }

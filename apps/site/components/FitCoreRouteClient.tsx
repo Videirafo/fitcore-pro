@@ -6,7 +6,7 @@ import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { PasswordStrengthField } from "@/components/ui/password-strength";
 
 type Json = Record<string, any>;
-type Mode = "home" | "login" | "onboarding" | "setup" | "invite" | "team" | "students" | "training" | "execution" | "evolution" | "agents" | "library" | "security" | "audit" | "settings" | "agenda" | "reports" | "finance";
+type Mode = "home" | "login" | "onboarding" | "setup" | "invite" | "team" | "students" | "athlete" | "training" | "execution" | "evolution" | "agents" | "library" | "security" | "audit" | "settings" | "agenda" | "reports" | "finance";
 type LoadState = "idle" | "loading" | "success" | "error";
 type RouteCopy = { eyebrow: string; title: string; text: string };
 // Legacy public-copy contract: Gerencie seus alunos, treinos e evolução
@@ -19,6 +19,7 @@ const routeCopy: Record<Mode, RouteCopy> = {
   invite: { eyebrow: "Convite", title: "Aceitar convite da unidade.", text: "Confira o convite, defina seu identificador e crie senha ou código de acesso." },
   team: { eyebrow: "Equipe", title: "Usuários e papéis da unidade.", text: "Crie professores e alunos sem copiar IDs; o sistema vincula cada pessoa ao negócio atual." },
   students: { eyebrow: "Alunos", title: "Cadastro de aluno em fluxo guiado.", text: "Escolha professor responsável por lista, registre objetivo e avance para prescrição." },
+  athlete: { eyebrow: "Athlete 360", title: "Tudo do atleta em uma única visão operacional.", text: "Perfil autorizado, metas, aderência, treino, histórico e decisões reais sem duplicar fontes." },
   training: { eyebrow: "Treinos", title: "Prescrição com seleção real de aluno.", text: "Escolha o aluno no dropdown, monte o treino e libere para execução após revisão." },
   execution: { eyebrow: "Execução", title: "Treino do dia com demonstração em GIF.", text: "O aluno vê o que fazer, marca cada exercício, registra esforço e conclui sem sair da sessão." },
   evolution: { eyebrow: "Evolução", title: "Histórico e progresso no aluno correto.", text: "A evolução abre com métricas, gráfico e histórico filtrados pela sessão e pelo papel." },
@@ -43,11 +44,28 @@ const exerciseMedia = [
 const agentPrompts = ["Criar treino personalizado", "Ajustar volume e intensidade", "Revisar progresso de um aluno", "Gerar orientação para o aluno"];
 
 async function api(path: string, options: RequestInit = {}): Promise<Json> {
-  const res = await fetch(path, { cache: "no-store", credentials: "include", headers: { "content-type": "application/json", ...(options.headers || {}) }, ...options });
+  const res = await fetch(path, { cache: "no-store", credentials: "include", ...options, headers: { "content-type": "application/json", ...(options.headers || {}) } });
   const text = await res.text();
   const data = text ? JSON.parse(text) : {};
   if (!res.ok) throw new Error(data.mensagem || data.erro || data.reason || `HTTP ${res.status}`);
   return data;
+}
+function idempotencyKey(scope: string): { storageKey: string; value: string } {
+  const storageKey = `fitcore.execution.idempotency.${scope}`;
+  const existing = window.sessionStorage.getItem(storageKey);
+  if (existing) return { storageKey, value: existing };
+  const value = `web:${crypto.randomUUID()}`;
+  window.sessionStorage.setItem(storageKey, value);
+  return { storageKey, value };
+}
+async function executionMutation(scope: string, path: string, options: RequestInit): Promise<Json> {
+  const operation = idempotencyKey(scope);
+  const result = await api(path, {
+    ...options,
+    headers: { ...(options.headers || {}), "Idempotency-Key": operation.value },
+  });
+  window.sessionStorage.removeItem(operation.storageKey);
+  return result;
 }
 function safe(value: any): string { return value === undefined || value === null || value === "" ? "—" : String(value); }
 function numberText(value: any): string { const n = Number(value ?? 0); return Number.isFinite(n) ? n.toLocaleString("pt-BR", { maximumFractionDigits: 1 }) : "0"; }
@@ -69,10 +87,15 @@ export function FitCoreRouteClient({ mode }: { mode: Mode }) {
   const [prescriptions, setPrescriptions] = useState<Json>({ prescriptions: [] });
   const [executions, setExecutions] = useState<Json>({ executions: [] });
   const [evolution, setEvolution] = useState<Json>({ students: [], weekly: [], summary: {} });
+  const [athlete360, setAthlete360] = useState<Json | null>(null);
+  const [assessmentHistory, setAssessmentHistory] = useState<Json>({ records: [], summary: {} });
+  const [assessmentTemplates, setAssessmentTemplates] = useState<Json[]>([]);
   const [setup, setSetup] = useState<Json>({ steps: [], progress_percent: 0 });
   const [detail, setDetail] = useState<Json | null>(null);
   const [agentAnswer, setAgentAnswer] = useState<Json | null>(null);
   const [dashboard, setDashboard] = useState<Json | null>(null);
+  const [executionAnalytics, setExecutionAnalytics] = useState<Json>({ summary: {}, alerts: [], by_action: [], recent: [] });
+  const [nextBestAction, setNextBestAction] = useState<Json | null>(null);
   const [studentQuery, setStudentQuery] = useState("");
   const role = roleOf(session);
   const isStaff = isStaffRole(role);
@@ -93,7 +116,7 @@ export function FitCoreRouteClient({ mode }: { mode: Mode }) {
     setState("loading"); setError("");
     try {
       const current = await loadSession(); const currentRole = roleOf(current); const staff = isStaffRole(currentRole);
-      const broad = ["setup", "home", "team", "students", "training", "execution", "evolution", "agents", "library", "security", "audit", "settings", "agenda", "reports", "finance"].includes(target);
+      const broad = ["setup", "home", "team", "students", "athlete", "training", "execution", "evolution", "agents", "library", "security", "audit", "settings", "agenda", "reports", "finance"].includes(target);
       if (target === "home" && currentRole !== "visitante") {
         const consolidated = await api(`/api/mvp-37/dashboard?v=${Date.now()}`).catch(() => null);
         if (consolidated?.ok) {
@@ -111,6 +134,30 @@ export function FitCoreRouteClient({ mode }: { mode: Mode }) {
       if (currentRole === "gestor" && broad) setSetup(await api(`/api/mvp-31/setup?v=${Date.now()}`).catch(() => ({ steps: [], progress_percent: 0 })));
       if (currentRole === "gestor" && broad) setTeam(await api(`/api/mvp-22/users?v=${Date.now()}`).catch(() => ({ users: [], invites: [] })));
       if (staff && ["students", "training", "home", "agents", "library", "reports", "agenda", "execution", "evolution"].includes(target)) setStudents(await api(`/api/mvp-23/students?limit=100&v=${Date.now()}`));
+      if (target === "athlete") {
+        if (staff) {
+          const roster = await api(`/api/mvp-23/students?limit=100&v=${Date.now()}`);
+          setStudents(roster);
+          const requested = new URLSearchParams(window.location.search).get("student") || roster?.students?.[0]?.id || "";
+          if (requested) {
+            const result = await api(`/api/vnext/athlete-360/students/${encodeURIComponent(requested)}?v=${Date.now()}`);
+            setAthlete360(result.athlete || null);
+            setStudentQuery(String(requested));
+            setAssessmentHistory(await api(`/api/vnext/assessments/students/${encodeURIComponent(requested)}?limit=20&v=${Date.now()}`).catch(() => ({ records: [], summary: result.athlete?.assessments || {} })));
+          } else {
+            setAthlete360(null);
+            setAssessmentHistory({ records: [], summary: {} });
+          }
+        } else if (currentRole === "aluno") {
+          const result = await api(`/api/vnext/athlete-360/me?v=${Date.now()}`);
+          setAthlete360(result.athlete || null);
+          setAssessmentHistory(await api(`/api/vnext/assessments/me?limit=20&v=${Date.now()}`).catch(() => ({ records: [], summary: result.athlete?.assessments || {} })));
+        }
+        if (currentRole !== "visitante") {
+          const templateResult = await api(`/api/vnext/assessments/templates?v=${Date.now()}`).catch(() => ({ templates: [] }));
+          setAssessmentTemplates(templateResult.templates || []);
+        }
+      }
       if (["training", "execution", "home", "agents", "library", "reports"].includes(target)) {
         if (staff) setPrescriptions(await api(`/api/mvp-24/prescriptions?limit=100&v=${Date.now()}`));
         if (currentRole === "aluno") setPrescriptions(await api(`/api/mvp-24/my-workouts?status=aprovado&limit=60&v=${Date.now()}`));
@@ -122,6 +169,14 @@ export function FitCoreRouteClient({ mode }: { mode: Mode }) {
       if (["evolution", "home", "agents", "reports"].includes(target)) {
         if (staff) setEvolution(await api(`/api/mvp-26/evolution?limit=100&v=${Date.now()}`));
         if (currentRole === "aluno") setEvolution(await api(`/api/mvp-26/my-evolution?limit=100&v=${Date.now()}`));
+      }
+      if (staff && ["audit", "reports", "agents", "execution"].includes(target)) {
+        const result = await api(`/api/mvp-25/analytics?window_hours=168&v=${Date.now()}`);
+        setExecutionAnalytics({ ...(result.analytics || { summary: {}, alerts: [], by_action: [], recent: [] }), decision_intelligence: result.decision_intelligence || {}, execution_remediation: result.execution_remediation || {} });
+      }
+      if (currentRole !== "visitante" && target === "execution") {
+        const nba = await api("/api/mvp-25/analytics/next-best-action", { method: "POST", body: "{}" });
+        setNextBestAction(nba.proposal || null);
       }
       setState("success");
     } catch (err) { setError(err instanceof Error ? err.message : "Não foi possível carregar os dados."); setState("error"); }
@@ -139,15 +194,164 @@ export function FitCoreRouteClient({ mode }: { mode: Mode }) {
   async function submitStudent(event: FormEvent<HTMLFormElement>) { event.preventDefault(); const payload = formPayload(event.currentTarget); const result = await runAction("Cadastrar aluno", () => api("/api/mvp-23/students", { method: "POST", body: JSON.stringify(payload) }), "students"); const studentId = result?.student?.id || result?.created?.id; if (studentId) router.push(`/treinos?student=${encodeURIComponent(studentId)}`); }
   async function submitPrescription(event: FormEvent<HTMLFormElement>) { event.preventDefault(); const payload = formPayload(event.currentTarget); payload.exercicios = String(payload.exercicios || "").split("\n").map((item) => item.trim()).filter(Boolean); const result = await runAction("Criar prescrição", () => api("/api/mvp-24/prescriptions", { method: "POST", body: JSON.stringify(payload) }), "training"); if (result?.prescription?.id) setDetail(result); }
   async function reviewPrescription(id: string, status: "aprovado" | "ajustes_solicitados") { await runAction(status === "aprovado" ? "Aprovar treino" : "Solicitar ajustes", () => api(`/api/mvp-24/prescriptions/${encodeURIComponent(id)}/review`, { method: "POST", body: JSON.stringify({ status, observacoes: status === "aprovado" ? "Treino aprovado no painel." : "Ajustes solicitados no painel." }) }), "training"); }
-  async function startExecution(workoutId: string) { await runAction("Iniciar treino", () => api("/api/mvp-25/executions/start", { method: "POST", body: JSON.stringify({ workout_id: workoutId }) }), "execution"); }
-  async function markExerciseDone(executionId: string, index: number) { await runAction("Marcar exercício", () => api(`/api/mvp-25/executions/${encodeURIComponent(executionId)}/exercises/${index}/done`, { method: "POST", body: JSON.stringify({ observacao: "Marcado no painel." }) }), "execution"); }
-  async function finishExecution(event: FormEvent<HTMLFormElement>) { event.preventDefault(); const payload = formPayload(event.currentTarget); const id = String(payload.execution_id || ""); delete payload.execution_id; await runAction("Concluir treino", () => api(`/api/mvp-25/executions/${encodeURIComponent(id)}/finish`, { method: "POST", body: JSON.stringify(payload) }), "execution"); }
+  async function startExecution(workoutId: string, proposalId = "") { await runAction("Iniciar treino", () => executionMutation(`start:${workoutId}`, "/api/mvp-25/executions/start", { method: "POST", headers: proposalId ? { "X-FitCore-Proposal-Id": proposalId } : {}, body: JSON.stringify({ workout_id: workoutId }) }), "execution"); }
+  async function markExerciseDone(executionId: string, index: number, proposalId = "") { await runAction("Marcar exercício", () => executionMutation(`exercise:${executionId}:${index}`, `/api/mvp-25/executions/${encodeURIComponent(executionId)}/exercises/${index}/done`, { method: "POST", headers: proposalId ? { "X-FitCore-Proposal-Id": proposalId } : {}, body: JSON.stringify({ observacao: "Marcado no painel." }) }), "execution"); }
+  async function finishExecution(event: FormEvent<HTMLFormElement>) { event.preventDefault(); const payload = formPayload(event.currentTarget); const id = String(payload.execution_id || ""); delete payload.execution_id; const proposalId = nextBestAction?.action_id === "fitcore.workout.execution.finish" && String(nextBestAction?.resource_id || "") === id ? String(nextBestAction?.proposal_id || "") : ""; await runAction("Concluir treino", () => executionMutation(`finish:${id}`, `/api/mvp-25/executions/${encodeURIComponent(id)}/finish`, { method: "POST", headers: proposalId ? { "X-FitCore-Proposal-Id": proposalId } : {}, body: JSON.stringify(payload) }), "execution"); }
+  async function decideNextBestAction(proposal: Json, decision: "accept" | "reject") {
+    const proposalId = String(proposal?.proposal_id || "");
+    if (!proposalId) throw new Error("Proposta de decisão inválida.");
+    const result = await api(`/api/mvp-25/analytics/decisions/${encodeURIComponent(proposalId)}/${decision}`, { method: "POST", body: "{}" });
+    return result?.decision || {};
+  }
+  async function executeNextBestAction(proposal: Json) {
+    if (!proposal?.governed) return;
+    try {
+      if (proposal.audit_state !== "accepted") {
+        await decideNextBestAction(proposal, "accept");
+        proposal = { ...proposal, audit_state: "accepted" };
+        setNextBestAction(proposal);
+      }
+      if (proposal.action_id === "fitcore.workout.execution.start") return startExecution(String(proposal.binding?.workout_id || proposal.resource_id || ""), String(proposal.proposal_id || ""));
+      if (proposal.action_id === "fitcore.workout.exercise.complete") return markExerciseDone(String(proposal.binding?.execution_id || proposal.resource_id || ""), Number(proposal.binding?.index || 0), String(proposal.proposal_id || ""));
+      if (proposal.action_id === "fitcore.workout.execution.finish") setToast({ type: "info", title: "Decisão aceita", message: "Preencha esforço e duração para concluir pelo Execution Kernel." });
+    } catch (err) {
+      setToast({ type: "error", title: "Decisão não aplicada", message: err instanceof Error ? err.message : "Não foi possível aceitar a recomendação." });
+    }
+  }
+  async function rejectNextBestAction(proposal: Json) {
+    try {
+      await decideNextBestAction(proposal, "reject");
+      setNextBestAction(null);
+      setToast({ type: "success", title: "Recomendação rejeitada", message: "A decisão foi registrada e não será executada." });
+    } catch (err) {
+      setToast({ type: "error", title: "Decisão não registrada", message: err instanceof Error ? err.message : "Não foi possível rejeitar a recomendação." });
+    }
+  }
   async function loadStudentEvolution(studentId: string) { await runAction("Carregar evolução", () => api(`/api/mvp-26/students/${encodeURIComponent(studentId)}/evolution?limit=100`), "evolution"); }
+  async function loadAthlete360(studentId: string) {
+    if (!studentId) return;
+    setState("loading"); setError(""); setStudentQuery(studentId);
+    try {
+      const result = await api(`/api/vnext/athlete-360/students/${encodeURIComponent(studentId)}?v=${Date.now()}`);
+      setAthlete360(result.athlete || null);
+      setAssessmentHistory(await api(`/api/vnext/assessments/students/${encodeURIComponent(studentId)}?limit=20&v=${Date.now()}`).catch(() => ({ records: [], summary: result.athlete?.assessments || {} })));
+      window.history.replaceState(null, "", `/atleta?student=${encodeURIComponent(studentId)}`);
+      setState("success");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Não foi possível carregar o Athlete 360.");
+      setState("error");
+    }
+  }
+  async function submitAthleteGoal(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const payload = formPayload(form);
+    const endpoint = role === "aluno"
+      ? "/api/vnext/athlete-360/me/goals"
+      : `/api/vnext/athlete-360/students/${encodeURIComponent(String(athlete360?.student_id || firstStudentId))}/goals`;
+    await runAction("Criar meta", () => api(endpoint, { method: "POST", body: JSON.stringify(payload) }), "athlete");
+    form.reset();
+  }
+  async function updateAthleteGoal(goalId: string, status: string) {
+    await runAction(status === "achieved" ? "Concluir meta" : "Atualizar meta", () => api(
+      `/api/vnext/athlete-360/goals/${encodeURIComponent(goalId)}`,
+      { method: "POST", body: JSON.stringify({ status, reason_code: status === "achieved" ? "goal_achieved_ui" : "goal_updated_ui" }) },
+    ), "athlete");
+  }
+  function latestAssessmentTemplate(kind: "anamnesis" | "physical") {
+    return assessmentTemplates
+      .filter((item: Json) => item.assessment_kind === kind)
+      .sort((a: Json, b: Json) => Number(b.version || 0) - Number(a.version || 0))[0] || null;
+  }
+  async function setAssessmentConsent(scope: "assessment_data" | "ai_coach_derived_signals", consentState: "granted" | "revoked") {
+    await runAction(consentState === "granted" ? "Registrar consentimento" : "Revogar consentimento", () => api(
+      "/api/vnext/assessments/consents",
+      { method: "POST", body: JSON.stringify({ scope, state: consentState, consent_version: "v1" }) },
+    ), "athlete");
+  }
+  async function publishAssessmentTemplate(kind: "anamnesis" | "physical") {
+    const body = kind === "anamnesis"
+      ? { template_code: "anamnesis_standard", title: "Anamnese padrão", assessment_kind: "anamnesis", schema: { fields: ["training_history", "declared_restrictions", "routine", "sleep_quality"] } }
+      : { template_code: "physical_standard", title: "Avaliação física padrão", assessment_kind: "physical", schema: { measurements: ["body_weight", "waist_circumference"] } };
+    await runAction("Publicar template", () => api(
+      "/api/vnext/assessments/templates",
+      { method: "POST", body: JSON.stringify(body) },
+    ), "athlete");
+  }
+  async function submitAnamnesis(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const payload = formPayload(form);
+    const template = latestAssessmentTemplate("anamnesis");
+    if (!template) {
+      setToast({ type: "error", title: "Template ausente", message: "O gestor precisa publicar um template de anamnese primeiro." });
+      return;
+    }
+    const result = await runAction("Registrar anamnese", () => api(
+      "/api/vnext/assessments/me/records",
+      { method: "POST", body: JSON.stringify({
+        template_code: template.template_code,
+        template_version: template.version,
+        assessment_kind: "anamnesis",
+        responses: {
+          training_history: payload.training_history || "",
+          declared_restrictions: payload.declared_restrictions || "",
+          routine: payload.routine || "",
+          sleep_quality: payload.sleep_quality || "",
+        },
+        measurements: [],
+        attachments: [],
+      }) },
+    ), "athlete");
+    if (result) form.reset();
+  }
+  async function submitPhysicalAssessment(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const payload = formPayload(form);
+    const template = latestAssessmentTemplate("physical");
+    const studentId = String(athlete360?.student_id || firstStudentId || "");
+    if (!template || !studentId) {
+      setToast({ type: "error", title: "Avaliação indisponível", message: !template ? "Publique um template físico primeiro." : "Selecione um atleta." });
+      return;
+    }
+    const measurements: Json[] = [];
+    const bodyWeight = payload.body_weight;
+    const waist = payload.waist_circumference;
+    if (bodyWeight !== undefined && bodyWeight !== null && String(bodyWeight).trim() !== "") {
+      const value = Number(bodyWeight);
+      if (!Number.isFinite(value)) {
+        setToast({ type: "error", title: "Medida inválida", message: "Informe um peso corporal válido." });
+        return;
+      }
+      measurements.push({ code: "body_weight", value, unit: "kg", method: "scale" });
+    }
+    if (waist !== undefined && waist !== null && String(waist).trim() !== "") {
+      const value = Number(waist);
+      if (!Number.isFinite(value)) {
+        setToast({ type: "error", title: "Medida inválida", message: "Informe uma circunferência válida." });
+        return;
+      }
+      measurements.push({ code: "waist_circumference", value, unit: "cm", method: "tape" });
+    }
+    const result = await runAction("Registrar avaliação física", () => api(
+      `/api/vnext/assessments/students/${encodeURIComponent(studentId)}/records`,
+      { method: "POST", body: JSON.stringify({
+        template_code: template.template_code,
+        template_version: template.version,
+        assessment_kind: "physical",
+        responses: { notes: payload.notes || "" },
+        measurements,
+        attachments: [],
+      }) },
+    ), "athlete");
+    if (result) form.reset();
+  }
   async function askAgent(prompt: string) { const result = await runAction("Assistente IA", () => api("/api/mvp-32/agent", { method: "POST", body: JSON.stringify({ prompt, module: mode }) }), mode); if (result) setAgentAnswer(result); }
 
   const publicHome = mode === "home" && !session;
   const focusedEntry = mode === "login" || mode === "onboarding" || mode === "invite";
-  return <section className={`route-page premium-workspace ${focusedEntry ? "entry-route" : ""}`} data-mode={mode}>{focusedEntry ? null : <TopSearch session={session} />}{focusedEntry ? null : <div className={`route-hero ${publicHome ? "public-hero" : ""}`}><div><p className="eyebrow">{copy.eyebrow}</p><h1>{copy.title}</h1><p>{copy.text}</p><div className="hero-actions-inline"><Link className="primary-pill" href="/cadastro">Começar agora</Link><Link className="button secondary" href="/login">Entrar</Link></div></div>{publicHome ? <LandingPreviewCard /> : <SessionPanel session={session} state={state} error={error} onRefresh={() => loadRouteData(mode)} />}</div>}{!publicHome && !focusedEntry ? <RoleDashboard session={session} navigation={navigation} team={team} students={students} prescriptions={prescriptions} executions={executions} evolution={evolution} setup={setup} /> : null}<Toast toast={toast} onClose={() => setToast(null)} />
+  return <section className={`route-page premium-workspace ${focusedEntry ? "entry-route" : ""}`} data-mode={mode}>{focusedEntry ? null : <TopSearch session={session} />}{focusedEntry ? null : <div className={`route-hero ${publicHome ? "public-hero" : "internal-hero"}`}><div><p className="eyebrow">{copy.eyebrow}</p><h1>{copy.title}</h1><p>{copy.text}</p>{publicHome ? <div className="hero-actions-inline"><Link className="primary-pill" href="/cadastro">Começar agora</Link><Link className="button secondary" href="/login">Entrar</Link></div> : null}</div>{publicHome ? <LandingPreviewCard /> : null}</div>}<Toast toast={toast} onClose={() => setToast(null)} />
     {mode === "home" && <HomePanel session={session} role={role} setup={setup} team={team} students={students} prescriptions={prescriptions} executions={executions} evolution={evolution} agentAnswer={agentAnswer} onAskAgent={askAgent} dashboard={dashboard} />}
     {mode === "login" && <LoginPanel onSubmit={submitLogin} onLogout={logout} state={state} />}
     {mode === "onboarding" && <OnboardingPanel onSubmit={submitOnboarding} state={state} />}
@@ -155,16 +359,17 @@ export function FitCoreRouteClient({ mode }: { mode: Mode }) {
     {mode === "invite" && <InvitePanel onSubmit={submitInviteAccept} state={state} />}
     {mode === "team" && <TeamPanel role={role} data={team} detail={detail} state={state} error={error} onCreate={submitUser} onInvite={submitInvite} onRefresh={() => loadRouteData("team")} />}
     {mode === "students" && <StudentsPanel role={role} team={team} data={students} detail={detail} state={state} error={error} onSubmit={submitStudent} onRefresh={() => loadRouteData("students")} />}
+    {mode === "athlete" && <Athlete360Panel role={role} data={athlete360} students={students?.students || []} assessments={assessmentHistory} assessmentTemplates={assessmentTemplates} state={state} error={error} selectedStudentId={studentQuery || athlete360?.student_id || ""} onSelect={loadAthlete360} onCreateGoal={submitAthleteGoal} onGoalStatus={updateAthleteGoal} onAssessmentConsent={setAssessmentConsent} onPublishAssessmentTemplate={publishAssessmentTemplate} onSubmitAnamnesis={submitAnamnesis} onSubmitPhysicalAssessment={submitPhysicalAssessment} onRefresh={() => loadRouteData("athlete")} />}
     {mode === "training" && <TrainingPanel role={role} students={students?.students || []} data={prescriptions} detail={detail} state={state} error={error} selectedStudentId={firstStudentId} onSubmit={submitPrescription} onReview={reviewPrescription} onRefresh={() => loadRouteData("training")} />}
-    {mode === "execution" && <ExecutionPanel role={role} workouts={prescriptions} executions={executions} detail={detail} state={state} error={error} firstPrescriptionId={firstPrescriptionId} firstExecutionId={firstExecutionId} onStart={startExecution} onMarkDone={markExerciseDone} onFinish={finishExecution} onRefresh={() => loadRouteData("execution")} onAskAgent={askAgent} agentAnswer={agentAnswer} />}
+    {mode === "execution" && <ExecutionPanel role={role} workouts={prescriptions} executions={executions} detail={detail} state={state} error={error} firstPrescriptionId={firstPrescriptionId} firstExecutionId={firstExecutionId} nextBestAction={nextBestAction} onNextBest={executeNextBestAction} onRejectNextBest={rejectNextBestAction} onStart={startExecution} onMarkDone={markExerciseDone} onFinish={finishExecution} onRefresh={() => loadRouteData("execution")} onAskAgent={askAgent} agentAnswer={agentAnswer} />}
     {mode === "evolution" && <EvolutionPanel data={evolution} detail={detail} state={state} error={error} isStaff={isStaff} onStudent={loadStudentEvolution} onRefresh={() => loadRouteData("evolution")} />}
     {mode === "agents" && <AgentsPanel role={role} data={{ team, students, prescriptions, executions, evolution }} answer={agentAnswer} onAsk={askAgent} />}
     {mode === "library" && <LibraryPanel workouts={prescriptions} onAskAgent={askAgent} />}
     {mode === "security" && <SecurityPanel session={session} />}
-    {mode === "audit" && <AuditPanel session={session} executions={executions} />}
+    {mode === "audit" && <AuditPanel session={session} executions={executions} analytics={executionAnalytics} />}
     {mode === "settings" && <SettingsPanel session={session} />}
     {mode === "agenda" && <AgendaPanel students={students} executions={executions} />}
-    {mode === "reports" && <ReportsPanel students={students} prescriptions={prescriptions} executions={executions} evolution={evolution} />}
+    {mode === "reports" && <ReportsPanel students={students} prescriptions={prescriptions} executions={executions} evolution={evolution} analytics={executionAnalytics} />}
     {mode === "finance" && <FinancePanel students={students} />}
   </section>;
 }
@@ -184,12 +389,12 @@ function RoleConsole37({ dashboard, agentAnswer, onAskAgent }: { dashboard: Json
   const title = profile.title || "Dashboard real";
   return <div className={`role-console37 role-${role}`}>
     <section className="panel console37-hero wide">
-      <div><span className="eyebrow">Console inteligente</span><h2>{safe(title)}</h2><p>{safe(profile.summary || "Dados consolidados da unidade e do papel logado.")}</p><div className="role-next-actions">{actions.map((item: Json) => <Link className="primary-pill" key={item.href} href={item.href}>{safe(item.label)}</Link>)}</div></div>
-      <aside className="console37-source"><small>Fonte de confiança</small><strong>Dados da unidade</strong><span>Métricas, permissões e treino real</span><em>{safe(dashboard.tenant_slug)} · {safe(dashboard.actor_role)}</em></aside>
+      <div><span className="eyebrow">Hoje no FitCore</span><h2>{safe(title)}</h2><p>{safe(profile.summary || "O que precisa da sua atenção agora, sem ruído.")}</p><div className="role-next-actions">{actions.map((item: Json) => <Link className="primary-pill" key={item.href} href={item.href}>{safe(item.label)}</Link>)}</div></div>
+      <aside className="console37-source"><small>Contexto atual</small><strong>{role === "aluno" ? "Seu treino e evolução" : role === "professor" ? "Seus alunos e prescrições" : "Sua operação fitness"}</strong><span>Dados reais do seu perfil e unidade</span><em>{safe(dashboard.tenant_slug)} · {safe(dashboard.actor_role)}</em></aside>
     </section>
     <section className="console-kpi-grid">{kpis.map((item: Json) => <Metric key={item.label} label={safe(item.label)} value={safe(item.value)} hint={safe(item.hint)} />)}</section>
     <div className="console-main-grid">
-      <section className="panel console-primary-panel"><PanelTitle title={role === "aluno" ? "Treino aprovado automaticamente" : role === "professor" ? "Fila real de alunos e treinos" : "Operação real do tenant"} action="Atualizar" /><DashboardMainList37 role={role} students={students} prescriptions={prescriptions} executions={executions} evolutionStudents={evolutionStudents} /></section>
+      <section className="panel console-primary-panel"><PanelTitle title={role === "aluno" ? "Seu plano" : role === "professor" ? "Acompanhar agora" : "Prioridades da operação"} action="Atualizar" /><DashboardMainList37 role={role} students={students} prescriptions={prescriptions} executions={executions} evolutionStudents={evolutionStudents} /></section>
       <aside className="console-side-stack"><WorkoutToday37 workout={workout} /><AgentContext37 role={role} dashboard={dashboard} answer={agentAnswer} onAsk={onAskAgent} /><SecurityMini37 /></aside>
     </div>
   </div>;
@@ -212,12 +417,12 @@ function WorkoutToday37({ workout }: { workout: Json | null }) {
 function AgentContext37({ role, dashboard, answer, onAsk }: { role: string; dashboard: Json; answer: Json | null; onAsk: (prompt: string) => void }) {
   const facts = dashboard.agent_context?.facts || [];
   const prompt = role === "aluno" ? "Explique meu treino do dia e cuidados de execução" : role === "professor" ? "Analise meus alunos e treinos pendentes" : "Resuma a operação do tenant e prioridades de hoje";
-  return <section className="panel agent-context37"><h2>IA contextual</h2><p>Contexto enviado pela API consolidada, filtrado por tenant e papel.</p><div>{facts.slice(0, 4).map((fact: string) => <span key={fact}>{fact}</span>)}</div><button type="button" onClick={() => onAsk(prompt)}>Usar IA com este contexto</button>{answer?.reply ? <article className="agent-answer"><strong>Resposta</strong><p>{safe(answer.reply)}</p></article> : null}</section>;
+  return <section className="panel agent-context37"><h2>Coach IA</h2><p>Use o contexto real do seu perfil para decidir a próxima ação.</p><div>{facts.slice(0, 4).map((fact: string) => <span key={fact}>{fact}</span>)}</div><button type="button" onClick={() => onAsk(prompt)}>Usar IA com este contexto</button>{answer?.reply ? <article className="agent-answer"><strong>Resposta</strong><p>{safe(answer.reply)}</p></article> : null}</section>;
 }
 
-function SecurityMini37() { return <section className="panel security-mini37"><h2>Segurança ativa</h2><span>Sessão assinada</span><span>Tenant isolado</span><span>RBAC por papel</span><span>LGPD e auditoria</span></section>; }
+function SecurityMini37() { return <section className="panel security-mini37"><h2>Sistema protegido</h2><span>Sessão assinada · tenant isolado</span><span>Permissões por papel · LGPD · auditoria</span></section>; }
 
-function TopSearch({ session }: { session: Json | null }) { return <div className="workspace-top"><div className="global-search"><span>⌕</span><input aria-label="Busca" placeholder="Buscar alunos, treinos ou exercícios..." /></div><div className="top-tenant"><strong>{session?.tenant_slug || "FitCore Pro"}</strong><span>{session ? safe(session.actor_role) : "Acesso público"}</span></div></div>; }
+function TopSearch({ session }: { session: Json | null }) { return <div className="workspace-top fitcore-context-bar"><div><span className="label">Workspace</span><strong>{session?.tenant_slug || "FitCore Pro"}</strong></div><div className="top-tenant"><strong>{session ? safe(session.actor_name || session.actor_role) : "Acesso público"}</strong><span>{session ? safe(session.actor_role) : "Conheça o produto"}</span></div></div>; }
 function LandingPreviewCard() { return <aside className="landing-preview-card" aria-label="Prévia do FitCore Pro"><div className="preview-top"><span>Plataforma ativa</span><strong>FitCore Pro</strong></div><div className="preview-metrics"><Metric label="Alunos" value="124" /><Metric label="Execuções" value="892" /><Metric label="Evolução" value="+28%" /></div><div className="preview-chart"><i style={{height:"38%"}} /><i style={{height:"52%"}} /><i style={{height:"61%"}} /><i style={{height:"78%"}} /><i style={{height:"88%"}} /></div><p>Gestão completa para dono, professor e aluno: treinos, GIFs, IA, evolução, segurança e auditoria.</p></aside>; }
 function SessionPanel({ session, state, error, onRefresh }: { session: Json | null; state: LoadState; error: string; onRefresh: () => void }) { const logged = Boolean(session); return <aside className={`session-card ${logged ? "is-online" : "is-offline"}`}><small>{state === "loading" ? "Carregando" : logged ? "Sessão ativa" : "Entrada"}</small><strong>{logged ? safe(session?.actor_name) : "Entre para continuar"}</strong><span>{logged ? `${safe(session?.actor_role)} · ${safe(session?.tenant_slug)}` : statusText(error, "Entre ou crie uma unidade.")}</span><button type="button" className="secondary mini" onClick={onRefresh}>Atualizar</button></aside>; }
 function Toast({ toast, onClose }: { toast: Json | null; onClose: () => void }) { if (!toast) return null; return <div className={`toast toast-${toast.type || "info"}`}><div><strong>{safe(toast.title)}</strong><span>{safe(toast.message)}</span></div><button type="button" className="secondary mini" onClick={onClose}>Fechar</button></div>; }
@@ -307,8 +512,62 @@ function InvitePanel({ onSubmit, state }: { onSubmit: (event: FormEvent<HTMLForm
 function SetupPanel({ setup, session, state, error, onRefresh }: { setup: Json; session: Json | null; state: LoadState; error: string; onRefresh: () => void }) { const steps = setup.steps || []; if (!session) return <PermissionPanel title="Configurar" text="Entre como gestor para continuar a configuração da unidade." />; return <div className="dashboard-grid setup-workspace"><section className="panel wide setup-board"><div className="setup-board-head"><div><span className="label">Checklist da unidade</span><h2>{setup.all_done ? "Operação pronta para testar" : "Continue a primeira operação"}</h2><p>{setup.all_done ? "Equipe, aluno, treino, execução e evolução já foram validados nesta unidade." : "Cada etapa usa dados reais do sistema e salva progresso no negócio atual."}</p></div><div className="setup-progress"><strong>{numberText(setup.progress_percent)}%</strong><span>concluído</span></div></div><div className="setup-meter"><i style={{ width: `${Math.max(0, Math.min(100, Number(setup.progress_percent || 0)))}%` }} /></div><div className="setup-steps">{steps.length ? steps.map((step: Json) => <Link className={`setup-step ${step.done ? "is-done" : "is-open"}`} href={step.href || "/"} key={step.id}><span>{String(step.order || 1).padStart(2, "0")}</span><div><strong>{safe(step.title)}</strong><small>{step.done ? "Concluído" : "Abrir etapa"} · {safe(step.count)} registro(s)</small></div><em>{step.done ? "OK" : "Fazer"}</em></Link>) : <article className="item"><strong>Configuração não carregada</strong><span>{statusText(error, state === "loading" ? "Carregando..." : "Atualize para calcular o progresso.")}</span></article>}</div><div className="row-actions"><button type="button" className="secondary" onClick={onRefresh}>Atualizar progresso</button><Link className="primary-pill" href={setup?.steps?.find?.((step: Json) => !step.done)?.href || "/evolucao"}>{setup.all_done ? "Ver evolução" : "Continuar etapa"}</Link></div></section><section className="panel setup-summary"><h2>Próxima ação</h2><p>{setup.all_done ? "Use os perfis reais da sua unidade para validar cada papel." : `Etapa atual: ${safe(setup.current_step)}`}</p><div className="mini-grid"><Metric label="Professor" value={setup?.counters?.professors_with_access || 0} /><Metric label="Alunos" value={setup?.counters?.students || 0} /><Metric label="Treinos" value={setup?.counters?.workouts || 0} /><Metric label="Execuções" value={setup?.counters?.completed_executions || 0} /></div></section></div>; }
 function TeamPanel({ role, data, detail, state, error, onCreate, onInvite, onRefresh }: { role: string; data: Json; detail: Json | null; state: LoadState; error: string; onCreate: (event: FormEvent<HTMLFormElement>) => void; onInvite: (event: FormEvent<HTMLFormElement>) => void; onRefresh: () => void }) { const users = data.users || []; const invites = data.invites || []; if (role !== "gestor") return <PermissionPanel title="Equipe" text="Somente gestor administra usuários da unidade." />; return <div className="dashboard-grid"><section className="panel wide flow-guide"><FlowHeader current="Equipe" next="Alunos" href="/alunos" /><div className="flow-cards"><FlowCard title="1. Professor" text="Crie o professor que vai revisar treinos." /><FlowCard title="2. Aluno" text="Crie usuário aluno ou envie convite." /><FlowCard title="3. Cadastro operacional" text="No próximo passo, cadastre o aluno no módulo Alunos." /></div></section><form className="panel operational-form" onSubmit={onCreate}><FormHeader label="Equipe" title="Criar usuário" text="Usuário já entra vinculado à unidade atual." /><label>Nome<input name="nome" required placeholder="nome do usuário" /></label><label>Papel<select name="papel" defaultValue="professor"><option value="professor">Professor</option><option value="aluno">Aluno</option></select></label><label>E-mail<input name="email" required type="email" inputMode="email" autoComplete="email" placeholder="professor@academia.com" /></label><label>WhatsApp / telefone<input name="telefone" type="tel" inputMode="tel" autoComplete="tel" placeholder="(22) 99999-9999" /></label><label>Senha<input name="secret" required type="password" minLength={8} autoComplete="new-password" placeholder="mínimo 8 caracteres" /></label><button disabled={state === "loading"}>Criar usuário</button></form><section className="panel"><PanelTitle title="Usuários da unidade" action="Atualizar" onClick={onRefresh} /><List empty={statusText(error, "Nenhum usuário carregado.")} items={users} pick={(user) => [user.nome, user.papel, user.email || user.login_identifier || user.status]} /></section><form className="panel operational-form" onSubmit={onInvite}><FormHeader label="Convite" title="Gerar convite" text="O link leva o usuário para definir a própria credencial." /><label>Nome<input name="nome" required placeholder="nome do convidado" /></label><label>Papel<select name="papel" defaultValue="aluno"><option value="aluno">Aluno</option><option value="professor">Professor</option></select></label><label>E-mail sugerido<input name="login_identifier" type="email" inputMode="email" placeholder="aluno@email.com" /></label><button>Gerar convite</button></form><section className="panel"><h2>Convites recentes</h2><List empty="Nenhum convite recente." items={invites} pick={(invite) => [invite.nome_convidado || invite.nome, invite.papel, invite.status]} /><ActionSummary data={detail} /></section></div>; }
 function StudentsPanel({ role, team, data, detail, state, error, onSubmit, onRefresh }: { role: string; team: Json; data: Json; detail: Json | null; state: LoadState; error: string; onSubmit: (event: FormEvent<HTMLFormElement>) => void; onRefresh: () => void }) { const studentItems = data.students || []; const users = team.users || []; const professors = users.filter((user: Json) => user.papel === "professor" || user.role === "professor"); const alunoUsers = users.filter((user: Json) => user.papel === "aluno" || user.role === "aluno"); if (!isStaffRole(role)) return <PermissionPanel title="Alunos" text="Aluno acessa treino e evolução. Cadastro operacional fica com gestor ou professor." />; return <div className="split-grid"><form className="panel operational-form" onSubmit={onSubmit}><FormHeader label="Alunos" title="Cadastrar aluno" text="Vincule o usuário aluno e o professor responsável antes de avançar para treinos." /><label>Nome público<input name="nome_publico" required placeholder="nome do aluno" /></label>{alunoUsers.length ? <label>Usuário aluno<select name="user_id" required defaultValue={alunoUsers[0]?.id}>{alunoUsers.map((user: Json) => <option key={user.id} value={user.id}>{user.nome}</option>)}</select></label> : <p className="muted-note">Crie primeiro um usuário com papel Aluno na área Equipe.</p>}{professors.length ? <label>Professor responsável<select name="professor_id" defaultValue={professors[0]?.id}>{professors.map((professor: Json) => <option key={professor.id} value={professor.id}>{professor.nome}</option>)}</select></label> : <p className="muted-note">Crie primeiro um professor na área Equipe.</p>}<label>Código interno<input name="codigo_publico" placeholder="opcional" /></label><label>Nível<select name="nivel" defaultValue="iniciante"><option value="iniciante">Iniciante</option><option value="intermediario">Intermediário</option><option value="avancado">Avançado</option></select></label><label>Objetivo<input name="objetivo" defaultValue="força e evolução" /></label><label>Modalidade<input name="modalidade_preferida" defaultValue="academia" /></label><label>Frequência semanal<input name="frequencia_semana" type="number" min="1" max="7" defaultValue="3" /></label><label className="field-span-2 consent-line"><input name="consentimento_lgpd" type="checkbox" /> <span>Consentimento LGPD para processamento dos dados deste aluno pelo Assistente IA foi registrado.</span></label><p className="muted-note field-span-2">Sem este consentimento, o aluno continua funcionando normalmente no FitCore, mas seus dados não são enviados ao Hermes; o assistente usa apenas o fallback local.</p><button disabled={state === "loading" || !alunoUsers.length || !professors.length}>Cadastrar e prescrever treino</button></form><section className="panel"><PanelTitle title="Alunos ativos" action="Atualizar" onClick={onRefresh} /><List empty={statusText(error, "Nenhum aluno carregado.")} items={studentItems} pick={(student) => [student.nome_publico, student.professor_nome || student.nivel, `${student.objetivo || "objetivo"} · ${student.frequencia_semana || 0}x/semana`]} /><ActionSummary data={detail} /></section></div>; }
+function Athlete360Panel({ role, data, students, assessments, assessmentTemplates, state, error, selectedStudentId, onSelect, onCreateGoal, onGoalStatus, onAssessmentConsent, onPublishAssessmentTemplate, onSubmitAnamnesis, onSubmitPhysicalAssessment, onRefresh }: {
+  role: string; data: Json | null; students: Json[]; assessments: Json; assessmentTemplates: Json[]; state: LoadState; error: string;
+  selectedStudentId: string; onSelect: (studentId: string) => void;
+  onCreateGoal: (event: FormEvent<HTMLFormElement>) => void;
+  onGoalStatus: (goalId: string, status: string) => void;
+  onAssessmentConsent: (scope: "assessment_data" | "ai_coach_derived_signals", state: "granted" | "revoked") => void;
+  onPublishAssessmentTemplate: (kind: "anamnesis" | "physical") => void;
+  onSubmitAnamnesis: (event: FormEvent<HTMLFormElement>) => void;
+  onSubmitPhysicalAssessment: (event: FormEvent<HTMLFormElement>) => void;
+  onRefresh: () => void;
+}) {
+  if (!data) return <div className="dashboard-grid"><section className="panel wide"><PanelTitle title="Athlete 360" action="Atualizar" onClick={onRefresh} /><h2>{state === "loading" ? "Carregando visão do atleta..." : "Nenhum atleta disponível"}</h2><p>{statusText(error, role === "aluno" ? "Seu perfil operacional aparecerá quando o cadastro de aluno estiver vinculado à sua conta." : "Cadastre ou vincule um aluno para abrir a visão 360.")}</p></section></div>;
+  const profile = data.profile || {};
+  const relationships = data.relationships || {};
+  const goals = data.goals || [];
+  const training = data.training || {};
+  const adherence = data.adherence || {};
+  const today = data.today || {};
+  const timeline = data.timeline || [];
+  const decisions = data.decisions || [];
+  const availability = data.availability || {};
+  const privacy = data.privacy || {};
+  const assessmentSummary = data.assessments || assessments?.summary || {};
+  const assessmentRecords = assessments?.records || [];
+  const measurementTrends = assessmentSummary.measurement_trends || [];
+  const hasAnamnesisTemplate = assessmentTemplates.some((item: Json) => item.assessment_kind === "anamnesis");
+  const hasPhysicalTemplate = assessmentTemplates.some((item: Json) => item.assessment_kind === "physical");
+  const assessmentConsentGranted = assessmentSummary.assessment_data_consent === "granted";
+  const aiAssessmentConsentGranted = assessmentSummary.ai_coach_allowed === true;
+  const canAssess = role === "gestor" || role === "professor";
+  return <div className="dashboard-grid athlete-360-workspace">
+    <section className="panel wide">
+      <div className="panel-title"><div><span className="label">Athlete 360 · fonte operacional única</span><h2>{safe(profile.name)}</h2><p>{safe(profile.objective || "Objetivo ainda não definido")} · {safe(profile.preferred_modality || "modalidade não definida")} · {safe(profile.level)}</p></div><button type="button" className="secondary" onClick={onRefresh}>Atualizar</button></div>
+      {role !== "aluno" && students.length ? <label>Atleta<select aria-label="Selecionar atleta Athlete 360" value={selectedStudentId || data.student_id} onChange={(event) => onSelect(event.target.value)}>{students.map((student: Json) => <option key={student.id} value={student.id}>{safe(student.nome_publico)}</option>)}</select></label> : null}
+      <div className="metric-grid"><Metric label="Aderência 28 dias" value={`${numberText(adherence.adherence_28d_pct || 0)}%`} /><Metric label="Treinos 7 dias" value={adherence.completed_7d || 0} /><Metric label="Meta semanal" value={profile.weekly_frequency_target || 0} /><Metric label="Esforço médio" value={adherence.average_effort ?? "—"} /></div>
+    </section>
+    <section className="panel"><h2>Perfil autorizado</h2><div className="item-list"><article className="item"><strong>{safe(relationships.tenant_name || "Unidade")}</strong><span>{safe(relationships.coach_name || "Coach não vinculado")} · {safe(profile.status)}</span></article><article className="item"><strong>Privacidade</strong><span>{privacy.tenant_scoped ? "Tenant isolado" : "—"} · IA {privacy.ai_consent ? "autorizada" : "sem consentimento"}</span></article></div><p className="muted-note">Anamnese e avaliações ficam isoladas por tenant. O Athlete 360 mostra apenas resumo descritivo; não gera diagnóstico automático nem envia respostas brutas ao agente externo.</p></section>
+    <section className="panel"><h2>Hoje</h2><div className="item-list"><article className="item"><strong>{today.status === "continue_session" ? "Continuar sessão" : today.status === "workout_ready" ? "Treino liberado" : "Aguardando prescrição"}</strong><span>{safe(today.active_execution?.status || today.approved_workout?.objective || "Sem ação pendente")}</span></article><article className="item"><strong>Última atividade</strong><span>{safe(adherence.last_activity_at || "Sem execução registrada")}</span></article></div></section>
+    <form className="panel operational-form" onSubmit={onCreateGoal}><FormHeader label="Metas" title="Nova meta operacional" text="Registre metas mensuráveis sem duplicar o objetivo principal do cadastro." /><label>Meta<input name="title" required minLength={3} placeholder="Ex.: treinar 3 vezes por semana" /></label><label>Tipo<select name="goal_code" defaultValue="weekly_frequency"><option value="weekly_frequency">Frequência semanal</option><option value="strength_progress">Progresso de força</option><option value="consistency">Consistência</option><option value="performance">Performance</option></select></label><label>Valor alvo<input name="target_value" type="number" min="0" step="0.1" /></label><label>Unidade<input name="target_unit" placeholder="treinos/semana, kg, %" /></label><label>Data alvo<input name="target_date" type="date" /></label><label>Prioridade<select name="priority" defaultValue="medium"><option value="low">Baixa</option><option value="medium">Média</option><option value="high">Alta</option></select></label><button disabled={state === "loading"}>Adicionar meta</button></form>
+    <section className="panel wide"><h2>Metas e progresso</h2><div className="item-list">{goals.length ? goals.map((goal: Json) => <article className="item" key={goal.id}><strong>{safe(goal.title)}</strong><span>{safe(goal.status)} · {safe(goal.progress_value || 0)} / {safe(goal.target_value ?? "—")} {safe(goal.target_unit || "")} · prioridade {safe(goal.priority)}</span>{goal.status === "active" ? <div className="row-actions"><button type="button" onClick={() => onGoalStatus(String(goal.id), "achieved")}>Concluir meta</button><button type="button" className="secondary" onClick={() => onGoalStatus(String(goal.id), "paused")}>Pausar</button></div> : null}</article>) : <article className="item"><strong>Sem metas estruturadas</strong><span>Adicione a primeira meta mensurável do atleta.</span></article>}</div></section>
+    <section className="panel"><h2>Treino e aderência</h2><div className="metric-grid"><Metric label="Treinos prescritos" value={training.workouts_total || 0} /><Metric label="Liberados" value={training.approved_workouts || 0} /><Metric label="Concluídos 28d" value={adherence.completed_28d || 0} /><Metric label="Duração média" value={adherence.average_duration ? `${numberText(adherence.average_duration)} min` : "—"} /></div></section>
+    <section className="panel wide"><h2>Anamnese e avaliações físicas</h2><div className="metric-grid"><Metric label="Registros" value={assessmentSummary.assessment_count || 0} /><Metric label="Anamneses" value={assessmentSummary.anamnesis_count || 0} /><Metric label="Avaliações físicas" value={assessmentSummary.physical_count || 0} /><Metric label="Última avaliação" value={assessmentSummary.last_assessment_at ? String(assessmentSummary.last_assessment_at).slice(0, 10) : "—"} /></div><p className="muted-note">Histórico imutável por versão. Deltas são calculados server-side e são descritivos; não representam diagnóstico clínico.</p></section>
+    <section className="panel"><h2>Consentimento das avaliações</h2><div className="item-list"><article className="item"><strong>Dados de anamnese/avaliação</strong><span>{assessmentConsentGranted ? "Consentimento ativo" : "Consentimento ausente ou revogado"}</span></article><article className="item"><strong>Sinais derivados no AI Coach</strong><span>{aiAssessmentConsentGranted ? "Autorizados" : "Não autorizados"}</span></article></div>{role === "aluno" ? <div className="row-actions"><button type="button" onClick={() => onAssessmentConsent("assessment_data", assessmentConsentGranted ? "revoked" : "granted")}>{assessmentConsentGranted ? "Revogar dados de avaliação" : "Autorizar dados de avaliação"}</button><button type="button" className="secondary" onClick={() => onAssessmentConsent("ai_coach_derived_signals", aiAssessmentConsentGranted ? "revoked" : "granted")}>{aiAssessmentConsentGranted ? "Revogar sinais no Coach" : "Autorizar sinais no Coach"}</button></div> : <p className="muted-note">Somente o próprio aluno concede ou revoga esses escopos.</p>}</section>
+    <section className="panel"><h2>Templates versionados</h2><div className="item-list"><article className="item"><strong>Anamnese</strong><span>{hasAnamnesisTemplate ? "Template publicado" : "Sem template"}</span></article><article className="item"><strong>Avaliação física</strong><span>{hasPhysicalTemplate ? "Template publicado" : "Sem template"}</span></article></div>{role === "gestor" ? <div className="row-actions"><button type="button" onClick={() => onPublishAssessmentTemplate("anamnesis")}>Publicar nova versão de anamnese</button><button type="button" className="secondary" onClick={() => onPublishAssessmentTemplate("physical")}>Publicar nova versão física</button></div> : null}</section>
+    {role === "aluno" ? <form className="panel operational-form" onSubmit={onSubmitAnamnesis}><FormHeader label="Anamnese" title="Registrar nova versão" text="Cada envio cria um registro imutável. Correções futuras geram uma nova versão, sem apagar o histórico." /><label>Histórico de treino<textarea name="training_history" placeholder="Descreva sua experiência anterior." /></label><label>Restrições declaradas<textarea name="declared_restrictions" placeholder="Informe somente o que deseja registrar." /></label><label>Rotina<textarea name="routine" placeholder="Disponibilidade e rotina de treino." /></label><label>Qualidade do sono<select name="sleep_quality" defaultValue="regular"><option value="boa">Boa</option><option value="regular">Regular</option><option value="ruim">Ruim</option></select></label><button disabled={state === "loading" || !assessmentConsentGranted || !hasAnamnesisTemplate}>Registrar anamnese</button>{!assessmentConsentGranted ? <p className="muted-note">Autorize dados de avaliação antes de registrar a anamnese.</p> : null}</form> : null}
+    {canAssess ? <form className="panel operational-form" onSubmit={onSubmitPhysicalAssessment}><FormHeader label="Avaliação física" title="Novo registro periódico" text="Medições são evidências descritivas. O FitCore não produz diagnóstico automático." /><label>Peso corporal (kg)<input name="body_weight" type="number" min="0" step="0.1" /></label><label>Circunferência da cintura (cm)<input name="waist_circumference" type="number" min="0" step="0.1" /></label><label>Notas profissionais<textarea name="notes" placeholder="Observação operacional, sem diagnóstico automático." /></label><button disabled={state === "loading" || !assessmentConsentGranted || !hasPhysicalTemplate}>Registrar avaliação</button>{!assessmentConsentGranted ? <p className="muted-note">O aluno precisa autorizar dados de avaliação antes do registro.</p> : null}</form> : null}
+    <section className="panel"><h2>Evolução das medidas</h2><List empty="Ainda não há duas medições comparáveis." items={measurementTrends.slice(0, 8)} pick={(item) => [item.measurement_code || "medida", `${item.latest_value ?? "—"} ${item.unit || ""}`, item.previous_value == null ? "primeira medição" : `anterior ${item.previous_value} · Δ ${item.delta ?? "—"}`]} /></section>
+    <section className="panel wide"><h2>Histórico imutável de avaliações</h2><List empty="Nenhuma anamnese ou avaliação registrada." items={assessmentRecords.slice(0, 10)} pick={(item) => [item.assessment_kind === "anamnesis" ? "Anamnese" : "Avaliação física", `${item.template_code || "template"} v${item.template_version || 1}`, item.recorded_at || "—"]} /></section>
+    <section className="panel"><h2>Próximos módulos</h2><div className="item-list"><article className="item"><strong>Avaliações físicas</strong><span>{availability.physical_assessments ? "Disponível no #92" : `Programado no #${safe(availability.physical_assessments_issue || 92)}`}</span></article><article className="item"><strong>PR Engine</strong><span>{availability.pr_engine ? "Disponível" : `Programado no #${safe(availability.pr_engine_issue || 95)}`}</span></article></div></section>
+    <section className="panel wide"><h2>Timeline operacional</h2><List empty="A timeline aparece conforme metas, treinos e decisões são registrados." items={timeline.slice(0, 12)} pick={(item) => [item.event_type || item.kind, item.kind || "evento", item.occurred_at || "—"]} /></section>
+    <section className="panel wide"><h2>Decisões vinculadas</h2><List empty="Nenhuma decisão NBA vinculada a este atleta." items={decisions.slice(0, 8)} pick={(item) => [item.reason_code || item.action_id, item.state || "state", item.outcome_code || item.priority || "sem outcome"]} /></section>
+  </div>;
+}
+
 function TrainingPanel({ role, students, data, detail, state, error, selectedStudentId, onSubmit, onReview, onRefresh }: { role: string; students: Json[]; data: Json; detail: Json | null; state: LoadState; error: string; selectedStudentId: string; onSubmit: (event: FormEvent<HTMLFormElement>) => void; onReview: (id: string, status: "aprovado" | "ajustes_solicitados") => void; onRefresh: () => void }) { const canPrescribe = role === "gestor" || role === "professor"; const prescriptions = data.prescriptions || data.workouts || []; return <div className="split-grid">{canPrescribe ? <form className="panel operational-form" onSubmit={onSubmit}><FormHeader label="Treinos" title="Nova prescrição" text="Escolha um aluno real da unidade. Nenhum ID manual é necessário." /><label>Aluno<select name="student_id" required defaultValue={selectedStudentId}>{students.length ? students.map((student) => <option key={student.id} value={student.id}>{student.nome_publico}</option>) : <option value="">Cadastre um aluno antes</option>}</select></label><label>Nome do treino<input name="nome_treino" required defaultValue="Treino base semanal" /></label><label>Objetivo<input name="objetivo" defaultValue="força e condicionamento" /></label><label>Modalidade<input name="modalidade" defaultValue="academia" /></label><label>Foco<input name="foco" defaultValue="corpo inteiro" /></label><label>Dias por semana<input name="dias_semana" type="number" min="1" max="7" defaultValue="3" /></label><label>Exercícios<textarea name="exercicios" defaultValue={"Agachamento frontal\nPuxada alta\nSupino com halteres\nRemada sentada"} /></label><label>Orientações<textarea name="orientacoes" defaultValue="Executar com controle, registrar esforço e avisar desconforto." /></label><button disabled={state === "loading" || !students.length}>Criar prescrição</button></form> : <PermissionPanel title="Treinos" text="Aluno visualiza treinos liberados. Prescrição e revisão ficam com gestor ou professor." />}<section className="panel"><PanelTitle title={role === "aluno" ? "Meus treinos" : "Treinos da unidade"} action="Atualizar" onClick={onRefresh} /><div className="item-list">{prescriptions.length ? prescriptions.map((item: Json) => <article className="item" key={item.id}><strong>{safe(item.nome_treino || item.workout_name || item.id)}</strong><span>{safe(item.student_name || item.aluno_nome || "meu treino")} · {safe(item.status)}</span><ExerciseMediaGrid limit={2} compact />{canPrescribe ? <div className="row-actions"><button type="button" onClick={() => onReview(String(item.id), "aprovado")}>Aprovar</button><button type="button" className="secondary" onClick={() => onReview(String(item.id), "ajustes_solicitados")}>Pedir ajuste</button></div> : null}</article>) : <article className="item"><strong>Nenhum treino carregado</strong><span>{statusText(error, canPrescribe ? "Cadastre aluno e crie uma prescrição." : "Seu treino aparece aqui após liberação.")}</span></article>}</div><ActionSummary data={detail} /></section></div>; }
-function ExecutionPanel({ role, workouts, executions, detail, state, error, firstPrescriptionId, firstExecutionId, onStart, onMarkDone, onFinish, onRefresh, onAskAgent, agentAnswer }: { role: string; workouts: Json; executions: Json; detail: Json | null; state: LoadState; error: string; firstPrescriptionId: string; firstExecutionId: string; onStart: (workoutId: string) => void; onMarkDone: (executionId: string, index: number) => void; onFinish: (event: FormEvent<HTMLFormElement>) => void; onRefresh: () => void; onAskAgent: (prompt: string) => void; agentAnswer: Json | null }) { const approved = workouts.prescriptions || workouts.workouts || []; const items = executions.executions || []; const inProgress = items.filter((item: Json) => item.status === "em_execucao"); const isAluno = role === "aluno"; return <div className="student-workout-layout"><main><section className="panel workout-day-card"><div><span className="label">Treino do dia</span><h2>{approved[0]?.nome_treino || approved[0]?.workout_name || "Nenhum treino liberado"}</h2><p>{approved[0] ? `${safe(approved[0].objetivo || "Treino liberado")} · ${safe(approved[0].status)}` : "Aguardando uma prescrição real aprovada para esta conta."}</p></div><div className="quote">Disciplina é o que te faz continuar.</div></section><section className="metric-grid"><Metric label="Treinos liberados" value={approved.length} /><Metric label="Em execução" value={inProgress.length} /><Metric label="Concluídos" value={executions?.concluidos || 0} /><Metric label="Esforço médio" value={executions?.average_effort ?? "—"} /></section><section className="panel"><PanelTitle title="Exercícios do seu treino" action="Atualizar" onClick={onRefresh} /><ExerciseMediaGrid limit={4} onStart={() => firstPrescriptionId && onStart(firstPrescriptionId)} onMark={() => firstExecutionId && onMarkDone(firstExecutionId, 0)} /></section><section className="panel actions-panel"><h2>Ações permitidas</h2><div className="row-actions">{isAluno ? <><button type="button" onClick={() => onStart(firstPrescriptionId)} disabled={!firstPrescriptionId}>Iniciar treino liberado</button><button type="button" className="secondary" onClick={() => onMarkDone(firstExecutionId, 0)} disabled={!firstExecutionId}>Marcar próximo exercício</button></> : <span className="muted-note">Modo acompanhamento: gestor e professor visualizam. A execução é feita pelo aluno.</span>}<button type="button" className="secondary" onClick={onRefresh}>Recarregar painel</button></div><ActionSummary data={detail} /></section>{isAluno ? <form className="panel operational-form" onSubmit={onFinish}><FormHeader label="Aluno" title="Concluir execução" text="Selecione a sessão aberta. O sistema mantém você logado e registra o resultado." /><label>Execução em andamento<select name="execution_id" required defaultValue={firstExecutionId}>{inProgress.length ? inProgress.map((item: Json) => <option key={item.id} value={item.id}>{safe(item.nome_treino || item.workout_id)} · {safe(item.progresso_percentual)}%</option>) : <option value="">Inicie um treino antes</option>}</select></label><label>Esforço percebido<input name="percepcao_esforco" type="number" min="1" max="10" defaultValue="7" /></label><label>Duração em minutos<input name="duracao_minutos" type="number" min="1" max="480" defaultValue="45" /></label><label>Observações<textarea name="observacoes" defaultValue="Treino concluído com boa técnica." /></label><button disabled={state === "loading" || !firstExecutionId}>Concluir treino</button></form> : null}</main><aside><ProgressRing done={executions?.concluidos || 0} total={items.length || approved.length || 0} /><AgentPanel role={role} answer={agentAnswer} onAsk={onAskAgent} /><SecurityPanel session={null} compact /></aside></div>; }
+function ExecutionPanel({ role, workouts, executions, detail, state, error, firstPrescriptionId, firstExecutionId, nextBestAction, onNextBest, onRejectNextBest, onStart, onMarkDone, onFinish, onRefresh, onAskAgent, agentAnswer }: { role: string; workouts: Json; executions: Json; detail: Json | null; state: LoadState; error: string; firstPrescriptionId: string; firstExecutionId: string; nextBestAction: Json | null; onNextBest: (proposal: Json) => void; onRejectNextBest: (proposal: Json) => void; onStart: (workoutId: string) => void; onMarkDone: (executionId: string, index: number) => void; onFinish: (event: FormEvent<HTMLFormElement>) => void; onRefresh: () => void; onAskAgent: (prompt: string) => void; agentAnswer: Json | null }) { const approved = workouts.prescriptions || workouts.workouts || []; const items = executions.executions || []; const inProgress = items.filter((item: Json) => item.status === "em_execucao"); const isAluno = role === "aluno"; return <div className="student-workout-layout"><main><section className="panel workout-day-card"><div><span className="label">Treino do dia</span><h2>{approved[0]?.nome_treino || approved[0]?.workout_name || "Nenhum treino liberado"}</h2><p>{approved[0] ? `${safe(approved[0].objetivo || "Treino liberado")} · ${safe(approved[0].status)}` : "Aguardando uma prescrição real aprovada para esta conta."}</p></div><div className="quote">Disciplina é o que te faz continuar.</div></section><section className="metric-grid"><Metric label="Treinos liberados" value={approved.length} /><Metric label="Em execução" value={inProgress.length} /><Metric label="Concluídos" value={executions?.concluidos || 0} /><Metric label="Esforço médio" value={executions?.average_effort ?? "—"} /></section><NextBestActionCard proposal={nextBestAction} onExecute={onNextBest} onReject={onRejectNextBest} /><section className="panel"><PanelTitle title="Exercícios do seu treino" action="Atualizar" onClick={onRefresh} /><ExerciseMediaGrid limit={4} onStart={() => firstPrescriptionId && onStart(firstPrescriptionId)} onMark={() => firstExecutionId && onMarkDone(firstExecutionId, 0)} /></section><section className="panel actions-panel"><h2>Ações permitidas</h2><div className="row-actions">{isAluno ? <><button type="button" onClick={() => onStart(firstPrescriptionId)} disabled={!firstPrescriptionId}>Iniciar treino liberado</button><button type="button" className="secondary" onClick={() => onMarkDone(firstExecutionId, 0)} disabled={!firstExecutionId}>Marcar próximo exercício</button></> : <span className="muted-note">Modo acompanhamento: gestor e professor visualizam. A execução é feita pelo aluno.</span>}<button type="button" className="secondary" onClick={onRefresh}>Recarregar painel</button></div><ActionSummary data={detail} /></section>{isAluno ? <form className="panel operational-form" onSubmit={onFinish}><FormHeader label="Aluno" title="Concluir execução" text="Selecione a sessão aberta. O sistema mantém você logado e registra o resultado." /><label>Execução em andamento<select name="execution_id" required defaultValue={firstExecutionId}>{inProgress.length ? inProgress.map((item: Json) => <option key={item.id} value={item.id}>{safe(item.nome_treino || item.workout_id)} · {safe(item.progresso_percentual)}%</option>) : <option value="">Inicie um treino antes</option>}</select></label><label>Esforço percebido<input name="percepcao_esforco" type="number" min="1" max="10" defaultValue="7" /></label><label>Duração em minutos<input name="duracao_minutos" type="number" min="1" max="480" defaultValue="45" /></label><label>Observações<textarea name="observacoes" defaultValue="Treino concluído com boa técnica." /></label><button disabled={state === "loading" || !firstExecutionId}>Concluir treino</button></form> : null}</main><aside><ProgressRing done={executions?.concluidos || 0} total={items.length || approved.length || 0} /><AgentPanel role={role} answer={agentAnswer} onAsk={onAskAgent} /><SecurityPanel session={null} compact /></aside></div>; }
 function EvolutionPanel({ data, detail, state, error, isStaff, onStudent, onRefresh }: { data: Json; detail: Json | null; state: LoadState; error: string; isStaff: boolean; onStudent: (studentId: string) => void; onRefresh: () => void }) { const summary = data.summary || data.student || {}; const students = data.students || []; const weekly = data.weekly || []; const history = data.history || []; return <div className="dashboard-grid"><section className="panel wide"><PanelTitle title="Resumo de evolução" action="Atualizar" onClick={onRefresh} /><div className="metric-grid"><Metric label="Alunos" value={summary.students || (data.student ? 1 : 0)} /><Metric label="Execuções" value={summary.executions || summary.total_executions} /><Metric label="Concluídos" value={summary.completed || summary.completed_executions} /><Metric label="Esforço médio" value={summary.average_effort} /></div><Chart weekly={weekly} history={history} /></section>{isStaff ? <section className="panel"><h2>Progresso dos alunos</h2><div className="item-list">{students.length ? students.map((student: Json) => <button type="button" className="student-row" key={student.student_id} onClick={() => onStudent(String(student.student_id))}><strong>{safe(student.student_name)}</strong><span>{safe(student.completed_executions)} concluídos · esforço {safe(student.average_effort)} · {safe(student.progress_percent)}%</span></button>) : <article className="item"><strong>Nenhum progresso carregado</strong><span>{statusText(error, "Execute treinos para gerar histórico.")}</span></article>}</div></section> : <section className="panel"><h2>Minha evolução</h2>{data.student ? <MetricTable data={data} /> : <article className="item"><strong>Sem histórico</strong><span>{statusText(error, state === "loading" ? "Carregando..." : "Seu progresso aparece após concluir treinos.")}</span></article>}</section>}{detail ? <section className="panel wide"><h2>Detalhe do aluno</h2><MetricTable data={detail} /></section> : null}</div>; }
 function AgentsPanel({ role, data, answer, onAsk }: { role: string; data: Json; answer: Json | null; onAsk: (prompt: string) => void }) { return <div className="dashboard-grid"><AgentPanel role={role} answer={answer} onAsk={onAsk} wide /><section className="panel"><h2>Criação com IA para profissionais</h2><div className="item-list">{agentPrompts.map((prompt) => <button type="button" className="student-row" key={prompt} onClick={() => onAsk(prompt)}><strong>{prompt}</strong><span>Baseado no aluno, treino, execução e evolução disponíveis.</span></button>)}</div></section><section className="panel wide"><h2>Contexto usado pelo assistente</h2><div className="metric-grid"><Metric label="Alunos" value={data.students?.total || data.students?.students?.length || 0} /><Metric label="Treinos" value={data.prescriptions?.total || 0} /><Metric label="Execuções" value={data.executions?.total || 0} /><Metric label="Evolução" value={data.evolution?.students?.length || data.evolution?.student?.total_executions || 0} /></div><p className="muted-note">O agente responde com base no papel logado e registra evento por unidade.</p></section></div>; }
 function AgentPanel({ role, answer, onAsk, wide = false }: { role: string; answer: Json | null; onAsk: (prompt: string) => void; wide?: boolean }) { const allowed = role === "gestor" || role === "professor" || role === "aluno"; return <section className={`panel agent-panel ${wide ? "wide" : ""}`}><div className="agent-head"><span>✦</span><div><h2>{role === "aluno" ? "Assistente do aluno" : "IA para profissionais"}</h2><p>{role === "aluno" ? "Tire dúvidas sobre execução e segurança do treino." : "Crie, ajuste e revise treinos com dados da operação."}</p></div><b>Beta</b></div><div className="agent-actions">{agentPrompts.map((prompt) => <button type="button" className="secondary" key={prompt} disabled={!allowed} onClick={() => onAsk(prompt)}>{prompt}</button>)}</div><form className="agent-input" onSubmit={(event) => { event.preventDefault(); const input = event.currentTarget.elements.namedItem("prompt") as HTMLInputElement; const prompt = input.value.trim(); if (prompt) onAsk(prompt); input.value = ""; }}><input name="prompt" placeholder="Digite sua pergunta..." /><button type="submit" disabled={!allowed}>Enviar</button></form>{answer ? <article className="agent-answer"><strong>{safe(answer.title || "Resposta do agente")}</strong><p>{safe(answer.reply || answer.answer || answer.mensagem || answer.recommendation || "Ação registrada.")}</p></article> : <article className="agent-answer"><strong>Olá, posso ajudar?</strong><p>Peça um treino, ajuste de carga, explicação de exercício ou análise de evolução.</p></article>}</section>; }
@@ -331,11 +590,49 @@ function LibraryPanel({ workouts, onAskAgent }: { workouts: Json; onAskAgent: (p
 
 function ExerciseMediaGrid({ limit = 4, compact = false, onStart, onMark, items }: { limit?: number; compact?: boolean; onStart?: () => void; onMark?: () => void; items?: typeof exerciseMedia }) { const source = (items && items.length ? items : exerciseMedia).slice(0, limit); return <div className={`exercise-media-grid ${compact ? "is-compact" : ""}`}>{source.map((item, index) => <article className="exercise-media-card" key={item.slug}><div className="media-frame"><img src={`/media/exercises/${item.slug}.gif`} alt={`Demonstração de ${item.name}`} loading="lazy" /><span>{index + 1}</span></div><div><strong>{item.name}</strong><p>{item.muscles}</p><small>{item.sets} · Descanso: {item.rest}</small><em>{item.cue}</em></div><div className="media-actions"><button type="button" onClick={onStart}>Iniciar</button><button type="button" className="secondary" onClick={onMark}>Marcar feito</button></div></article>)}</div>; }
 
+function NextBestActionCard({ proposal, onExecute, onReject }: { proposal: Json | null; onExecute: (proposal: Json) => void; onReject: (proposal: Json) => void }) {
+  if (!proposal) return <section className="panel"><span className="label">Next Best Action</span><h2>Nenhuma ação necessária agora</h2><p className="muted-note">O FitCore não inventa recomendação quando falta evidência.</p></section>;
+  const executable = proposal.governed && proposal.action_id !== "fitcore.workout.execution.finish";
+  const evidence = proposal.evidence || {};
+  return <section className="panel wide">
+    <span className="label">Next Best Action · regra v{safe(proposal.rule_version)} · decisão {safe(proposal.audit_state || "proposed")}</span>
+    <h2>{safe(proposal.cta || "Próxima ação")}</h2>
+    <p>Motivo: {safe(proposal.reason_code)} · prioridade {safe(proposal.priority)}.</p>
+    <p className="muted-note">Evidência: {safe(evidence.tier || "none")} · outcomes {safe(evidence.outcome_count || 0)} · settlements {safe(evidence.settled_count || 0)} · aceitações {safe(evidence.accepted_count || 0)}{evidence.rank ? ` · rank ${safe(evidence.rank)}` : ""}.</p>
+    <div className="row-actions">
+      {executable ? <button type="button" onClick={() => onExecute(proposal)}>{proposal.audit_state === "accepted" ? safe(proposal.cta) : `Aceitar e ${safe(proposal.cta).toLowerCase()}`}</button> : proposal.action_id === "fitcore.workout.execution.finish" ? <button type="button" className="secondary" onClick={() => onExecute(proposal)}>{proposal.audit_state === "accepted" ? "Preencher conclusão" : "Aceitar e preencher conclusão"}</button> : <Link className="button secondary" href={proposal.route || "/auditoria"}>{safe(proposal.cta || "Revisar")}</Link>}
+      {proposal.audit_state === "proposed" ? <button type="button" className="secondary" onClick={() => onReject(proposal)}>Rejeitar recomendação</button> : null}
+      <span className="muted-note">Ranking transparente; proposta não é capability. Side effect passa exclusivamente pelo Execution Kernel.</span>
+    </div>
+  </section>;
+}
 function SecurityPanel({ session, compact = false }: { session: Json | null; compact?: boolean }) { return <section className={`panel security-panel ${compact ? "compact" : ""}`}><h2>Seus dados, sempre protegidos</h2><p>LGPD, sessão assinada, cookies seguros, rate limit, auditoria por unidade e acesso por papel.</p><div className="security-list"><span>LGPD em conformidade</span><span>Dados protegidos</span><span>Permissões por papel</span><span>Auditoria ativa</span></div>{session ? <small>{safe(session.actor_role)} · {safe(session.tenant_slug)}</small> : null}</section>; }
-function AuditPanel({ session, executions }: { session: Json | null; executions: Json }) { return <div className="dashboard-grid"><section className="panel wide"><h2>Auditoria da operação</h2><div className="metric-grid"><Metric label="Sessão" value={session ? "Ativa" : "—"} /><Metric label="Execuções" value={executions?.total || 0} /><Metric label="Eventos" value={executions?.events?.length || 0} /><Metric label="Escopo" value="Unidade" /></div></section><section className="panel"><h2>Últimos eventos</h2><List empty="Sem eventos carregados." items={executions?.events || []} pick={(event) => [event.evento || event.acao || "evento", event.status || "ok", event.criado_em || "recente"]} /></section></div>; }
+function AuditPanel({ session, executions, analytics }: { session: Json | null; executions: Json; analytics: Json }) {
+  const summary = analytics?.summary || {};
+  const alerts = analytics?.alerts || [];
+  const recent = analytics?.recent || [];
+  const decision = analytics?.decision_intelligence || {};
+  const ds = decision.summary || {};
+  const evidence = decision.evidence || [];
+  const remediation = analytics?.execution_remediation || {};
+  const rs = remediation.summary || {};
+  const routes = remediation.routes || [];
+  const remediationItems = remediation.items || [];
+  return <div className="dashboard-grid">
+    <section className="panel wide"><h2>Execution Analytics</h2><div className="metric-grid"><Metric label="Runs" value={summary.runs || 0} /><Metric label="Sucesso" value={`${numberText(summary.success_rate_pct || 0)}%`} /><Metric label="Retry wait" value={summary.retry_wait || 0} /><Metric label="Dead-letter" value={summary.dead_letter || 0} /></div><p className="muted-note">Latência média: {numberText(summary.avg_duration_ms || 0)} ms · settlement: {numberText(summary.avg_settlement_ms || 0)} ms · janela 7 dias.</p></section>
+    <section className="panel wide"><h2>Decision Intelligence</h2><div className="metric-grid"><Metric label="Propostas" value={ds.proposed || 0} /><Metric label="Aceite" value={`${numberText(ds.acceptance_rate_pct || 0)}%`} /><Metric label="Execução" value={`${numberText(ds.execution_rate_pct || 0)}%`} /><Metric label="Outcomes" value={ds.outcomes || 0} /></div><p className="muted-note">Ranking determinístico por outcomes → settlements → aceites; sem score opaco como autoridade.</p></section>
+    <section className="panel"><h2>Evidência por decisão</h2><List empty="Ainda sem histórico suficiente." items={evidence.slice(0, 6)} pick={(item) => [`#${item.rank || "—"} · ${item.reason_code || "reason"}`, item.tier || "none", `${item.outcome_count || 0} outcome(s) · ${item.settled_count || 0} settlement(s)`]} /></section>
+    <section className="panel"><h2>Alertas operacionais</h2><List empty="Nenhum alerta do Execution Kernel." items={alerts} pick={(item) => [item.code || "alerta", item.severity || "info", `${item.count || 0} ocorrência(s)`]} /></section>
+    <section className="panel wide"><h2>Execution Remediation</h2><div className="metric-grid"><Metric label="Aguardando retry" value={rs.awaiting_retry || 0} /><Metric label="Processing" value={rs.processing || 0} /><Metric label="Dead-letter" value={rs.dead_letter || 0} /><Metric label="MTTR" value={`${numberText(rs.avg_mttr_ms || 0)} ms`} /></div><p className="muted-note">Retry governado com backoff, limite de tentativas e capability server-only. Nenhum payload é exposto na fila.</p></section>
+    <section className="panel"><h2>Roteamento de remediation</h2><List empty="Nenhum item roteado." items={routes} pick={(item) => [item.route || "ops_standard", item.severity || "medium", `${item.count || 0} item(ns)`]} /></section>
+    <section className="panel"><h2>Fila de remediation</h2><List empty="Fila vazia." items={remediationItems.slice(0, 8)} pick={(item) => [item.action_id || item.remediation_id || "remediation", `${item.status || "unknown"} · ${item.route || "ops_standard"}`, `retry ${item.retry_count || 0}/${item.max_attempts || 0} · ${item.error_code || "sem erro"}`]} /></section>
+    <section className="panel wide"><h2>Correlação recente</h2><List empty="Sem runs recentes." items={recent} pick={(item) => [item.action_id || "action", item.state || "state", `${item.trace_id || "trace"} · ${item.execution_id || "execution"}`]} /></section>
+    <section className="panel"><h2>Auditoria da operação</h2><Metric label="Sessão" value={session ? "Ativa" : "—"} /><Metric label="Execuções de treino" value={executions?.total || 0} /></section>
+  </div>;
+}
 function SettingsPanel({ session }: { session: Json | null }) { return <div className="dashboard-grid"><section className="panel wide"><h2>Configurações da unidade</h2><div className="settings-grid"><article><strong>Marca</strong><span>FitCore Pro</span></article><article><strong>Perfil</strong><span>{safe(session?.actor_role || "visitante")}</span></article><article><strong>Segurança</strong><span>Ativa</span></article><article><strong>Módulos</strong><span>Gestão, treino, IA e evolução</span></article></div></section></div>; }
 function AgendaPanel({ students, executions }: { students: Json; executions: Json }) { return <div className="dashboard-grid"><section className="panel wide"><h2>Agenda operacional</h2><div className="timeline-list"><article><strong>Hoje</strong><span>Acompanhar execuções em andamento</span></article><article><strong>Esta semana</strong><span>Revisar alunos sem frequência registrada</span></article><article><strong>Próximo ciclo</strong><span>Atualizar prescrições e evolução</span></article></div></section><section className="panel"><h2>Resumo</h2><Metric label="Alunos" value={students?.total || students?.students?.length || 0} /><Metric label="Execuções" value={executions?.total || 0} /></section></div>; }
-function ReportsPanel({ students, prescriptions, executions, evolution }: { students: Json; prescriptions: Json; executions: Json; evolution: Json }) { return <div className="dashboard-grid"><section className="panel wide"><h2>Relatórios executivos</h2><div className="metric-grid"><Metric label="Alunos" value={students?.total || students?.students?.length || 0} /><Metric label="Treinos" value={prescriptions?.total || 0} /><Metric label="Execuções" value={executions?.total || 0} /><Metric label="Esforço médio" value={evolution?.summary?.average_effort || 0} /></div><Chart weekly={evolution?.weekly || []} history={evolution?.history || []} /></section></div>; }
+function ReportsPanel({ students, prescriptions, executions, evolution, analytics }: { students: Json; prescriptions: Json; executions: Json; evolution: Json; analytics: Json }) { const summary = analytics?.summary || {}; return <div className="dashboard-grid"><section className="panel wide"><h2>Relatórios executivos</h2><div className="metric-grid"><Metric label="Alunos" value={students?.total || students?.students?.length || 0} /><Metric label="Treinos" value={prescriptions?.total || 0} /><Metric label="Execuções" value={executions?.total || 0} /><Metric label="Esforço médio" value={evolution?.summary?.average_effort || 0} /></div><Chart weekly={evolution?.weekly || []} history={evolution?.history || []} /></section><section className="panel wide"><h2>Saúde do Execution Kernel</h2><div className="metric-grid"><Metric label="Runs" value={summary.runs || 0} /><Metric label="Attempts" value={summary.attempts || 0} /><Metric label="Operations" value={summary.operations || 0} /><Metric label="Success rate" value={`${numberText(summary.success_rate_pct || 0)}%`} /></div></section></div>; }
 function FinancePanel({ students }: { students: Json }) { return <div className="dashboard-grid"><section className="panel wide"><h2>Financeiro</h2><div className="metric-grid"><Metric label="Alunos ativos" value={students?.total || students?.students?.length || 0} /><Metric label="Cobrança" value="Não configurada" /><Metric label="Receita" value="—" /><Metric label="Pendências" value="—" /></div><p className="muted-note">Nenhum dado financeiro é estimado. Conecte um módulo de cobrança para preencher receita, planos e inadimplência com dados reais.</p></section></div>; }
 function ProgressRing({ done, total }: { done: number; total: number }) { const pct = total > 0 ? Math.round(Math.min(100, Math.max(0, (done / total) * 100))) : 0; return <section className="panel progress-panel"><h2>Seu progresso hoje</h2><div className="progress-ring" style={{ ["--progress" as any]: `${pct}%` }}><strong>{pct}%</strong><span>{done} de {total} exercícios</span></div><p>{pct ? "Continue até concluir a sessão." : "Inicie o primeiro exercício para começar."}</p></section>; }
 function PermissionPanel({ title, text }: { title: string; text: string }) { return <article className="panel permission-panel"><span className="label">Acesso por papel</span><h2>{title}</h2><p>{text}</p><Link className="button secondary" href="/">Voltar para visão geral</Link></article>; }

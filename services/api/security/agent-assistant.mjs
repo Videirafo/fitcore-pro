@@ -71,6 +71,97 @@ function contextPack(value = {}) {
   const prescriptions = Array.isArray(value?.prescriptions) ? value.prescriptions.filter(studentAllowed).map((item) => ({ nome: clean(item?.nome, "", 120), aluno: clean(item?.aluno, "", 100), status: clean(item?.status, "", 40) })).slice(0, 20) : [];
   const executions = Array.isArray(value?.executions) ? value.executions.filter(studentAllowed).map((item) => ({ aluno: clean(item?.aluno, "", 100), status: clean(item?.status, "", 40), esforco: item?.esforco ?? null, concluido_em: item?.concluido_em || null })).slice(0, 20) : [];
   const evolution = Array.isArray(value?.evolution) ? value.evolution.filter(studentAllowed).map((item) => ({ aluno: clean(item?.aluno, "", 100), frequencia: item?.frequencia ?? 0, progresso: item?.progresso ?? 0, esforco: item?.esforco ?? null })).slice(0, 20) : [];
+  const analyticsRaw = value?.execution_analytics && typeof value.execution_analytics === "object"
+    ? value.execution_analytics
+    : (value?.executionAnalytics && typeof value.executionAnalytics === "object" ? value.executionAnalytics : {});
+  const executionAnalytics = {
+    summary: {
+      runs: Number(analyticsRaw?.summary?.runs || 0),
+      succeeded: Number(analyticsRaw?.summary?.succeeded || 0),
+      failed: Number(analyticsRaw?.summary?.failed || 0),
+      retry_wait: Number(analyticsRaw?.summary?.retry_wait || 0),
+      dead_letter: Number(analyticsRaw?.summary?.dead_letter || 0),
+      stale: Number(analyticsRaw?.summary?.stale || 0),
+      success_rate_pct: Number(analyticsRaw?.summary?.success_rate_pct || 0),
+      avg_duration_ms: Number(analyticsRaw?.summary?.avg_duration_ms || 0),
+    },
+    alerts: Array.isArray(analyticsRaw?.alerts)
+      ? analyticsRaw.alerts.slice(0, 8).map((item) => ({
+          code: clean(item?.code, "", 120),
+          severity: clean(item?.severity, "", 20),
+          count: Number(item?.count || 0),
+        }))
+      : [],
+    recent: Array.isArray(analyticsRaw?.recent)
+      ? analyticsRaw.recent.slice(0, 8).map((item) => ({
+          trace_id: clean(item?.trace_id, "", 40),
+          execution_id: clean(item?.execution_id, "", 40),
+          action_id: clean(item?.action_id, "", 160),
+          state: clean(item?.state, "", 40),
+          error_code: clean(item?.error_code, "", 120),
+        }))
+      : [],
+  };
+  const decisionRaw = value?.decision_intelligence && typeof value.decision_intelligence === "object"
+    ? value.decision_intelligence
+    : (value?.decisionIntelligence && typeof value.decisionIntelligence === "object" ? value.decisionIntelligence : {});
+  const decisionIntelligence = {
+    summary: {
+      proposed: Number(decisionRaw?.summary?.proposed || 0),
+      accepted: Number(decisionRaw?.summary?.accepted || 0),
+      rejected: Number(decisionRaw?.summary?.rejected || 0),
+      execution_started: Number(decisionRaw?.summary?.execution_started || 0),
+      settled: Number(decisionRaw?.summary?.settled || 0),
+      outcomes: Number(decisionRaw?.summary?.outcomes || 0),
+      acceptance_rate_pct: Number(decisionRaw?.summary?.acceptance_rate_pct || 0),
+      outcome_rate_pct: Number(decisionRaw?.summary?.outcome_rate_pct || 0),
+    },
+    evidence: Array.isArray(decisionRaw?.evidence)
+      ? decisionRaw.evidence.slice(0, 6).map((item) => ({
+          rank: Number(item?.rank || 0),
+          reason_code: clean(item?.reason_code, "", 120),
+          action_id: clean(item?.action_id, "", 160),
+          tier: clean(item?.tier, "none", 20),
+          accepted_count: Number(item?.accepted_count || 0),
+          settled_count: Number(item?.settled_count || 0),
+          outcome_count: Number(item?.outcome_count || 0),
+          positive_outcome_count: Number(item?.positive_outcome_count || 0),
+        }))
+      : [],
+  };
+  const remediationRaw = value?.execution_remediation && typeof value.execution_remediation === "object"
+    ? value.execution_remediation
+    : (value?.executionRemediation && typeof value.executionRemediation === "object" ? value.executionRemediation : {});
+  const executionRemediation = {
+    summary: {
+      total: Number(remediationRaw?.summary?.total || 0),
+      awaiting_retry: Number(remediationRaw?.summary?.awaiting_retry || 0),
+      processing: Number(remediationRaw?.summary?.processing || 0),
+      dead_letter: Number(remediationRaw?.summary?.dead_letter || 0),
+      resolved: Number(remediationRaw?.summary?.resolved || 0),
+      retries: Number(remediationRaw?.summary?.retries || 0),
+      avg_mttr_ms: Number(remediationRaw?.summary?.avg_mttr_ms || 0),
+    },
+    routes: Array.isArray(remediationRaw?.routes)
+      ? remediationRaw.routes.slice(0, 6).map((item) => ({
+          route: clean(item?.route, "", 40),
+          severity: clean(item?.severity, "", 20),
+          count: Number(item?.count || 0),
+        }))
+      : [],
+    items: Array.isArray(remediationRaw?.items)
+      ? remediationRaw.items.slice(0, 8).map((item) => ({
+          remediation_id: clean(item?.remediation_id, "", 80),
+          action_id: clean(item?.action_id, "", 160),
+          status: clean(item?.status, "", 40),
+          severity: clean(item?.severity, "", 20),
+          route: clean(item?.route, "", 40),
+          error_code: clean(item?.error_code, "", 120),
+          retry_count: Number(item?.retry_count || 0),
+          max_attempts: Number(item?.max_attempts || 0),
+        }))
+      : [],
+  };
   const facts = consentRegistrySupplied
     ? [
         `Equipe disponível para IA: ${team.length}`,
@@ -78,9 +169,12 @@ function contextPack(value = {}) {
         `Prescrições disponíveis para IA: ${prescriptions.length}`,
         `Execuções disponíveis para IA: ${executions.length}`,
         `Evoluções disponíveis para IA: ${evolution.length}`,
+        `Execution Kernel: ${executionAnalytics.summary.runs} runs; success=${executionAnalytics.summary.succeeded}; retry_wait=${executionAnalytics.summary.retry_wait}; dead_letter=${executionAnalytics.summary.dead_letter}`,
+        `Decision Intelligence: propostas=${decisionIntelligence.summary.proposed}; aceitas=${decisionIntelligence.summary.accepted}; rejeitadas=${decisionIntelligence.summary.rejected}; settled=${decisionIntelligence.summary.settled}; outcomes=${decisionIntelligence.summary.outcomes}`,
+        `Execution Remediation: fila=${executionRemediation.summary.awaiting_retry}; processing=${executionRemediation.summary.processing}; dead_letter=${executionRemediation.summary.dead_letter}; resolved=${executionRemediation.summary.resolved}; retries=${executionRemediation.summary.retries}; mttr_ms=${executionRemediation.summary.avg_mttr_ms}`,
       ]
     : (Array.isArray(value?.facts) ? value.facts.map((item) => clean(item, "", 180)).filter(Boolean).slice(0, 12) : []);
-  return { source: clean(value?.source, "mvp37_consolidated_dashboard", 80), facts, team, students, prescriptions, executions, evolution };
+  return { source: clean(value?.source, "mvp37_consolidated_dashboard", 80), facts, team, students, prescriptions, executions, evolution, executionAnalytics, decisionIntelligence, executionRemediation };
 }
 
 function summarizeContext(pack) {
@@ -108,6 +202,31 @@ function buildGatewayPrompt(role, moduleName, prompt, pack) {
   if (prescriptions) sections.push(`Prescrições: ${prescriptions}`);
   if (executions) sections.push(`Execuções: ${executions}`);
   if (evolution) sections.push(`Evolução: ${evolution}`);
+  const exec = pack.executionAnalytics || { summary: {}, alerts: [], recent: [] };
+  if (Number(exec.summary?.runs || 0) > 0 || exec.alerts?.length) {
+    sections.push(`Execution Analytics: runs=${exec.summary.runs || 0}; succeeded=${exec.summary.succeeded || 0}; failed=${exec.summary.failed || 0}; retry_wait=${exec.summary.retry_wait || 0}; dead_letter=${exec.summary.dead_letter || 0}; stale=${exec.summary.stale || 0}; success_rate_pct=${exec.summary.success_rate_pct || 0}.`);
+    const alertText = compactItems(exec.alerts || [], (item) => `${item.code}[severity=${item.severity};count=${item.count}]`, 6);
+    if (alertText) sections.push(`Alertas de execução: ${alertText}`);
+    const traceText = compactItems(exec.recent || [], (item) => `${item.trace_id}/${item.execution_id} [action=${item.action_id};state=${item.state};error=${item.error_code || "none"}]`, 5);
+    if (traceText) sections.push(`Correlação sanitizada: ${traceText}`);
+  }
+  const decision = pack.decisionIntelligence || { summary: {}, evidence: [] };
+  if (Number(decision.summary?.proposed || 0) > 0 || decision.evidence?.length) {
+    sections.push(`Decision Intelligence: proposed=${decision.summary.proposed || 0}; accepted=${decision.summary.accepted || 0}; rejected=${decision.summary.rejected || 0}; execution_started=${decision.summary.execution_started || 0}; settled=${decision.summary.settled || 0}; outcomes=${decision.summary.outcomes || 0}; acceptance_rate_pct=${decision.summary.acceptance_rate_pct || 0}; outcome_rate_pct=${decision.summary.outcome_rate_pct || 0}.`);
+    const decisionEvidence = compactItems(decision.evidence || [], (item) => `#${item.rank || 0} ${item.reason_code}[action=${item.action_id || "none"};tier=${item.tier || "none"};accepted=${item.accepted_count || 0};settled=${item.settled_count || 0};outcomes=${item.outcome_count || 0};positive=${item.positive_outcome_count || 0}]`, 6);
+    if (decisionEvidence) sections.push(`Evidência de decisão sanitizada: ${decisionEvidence}`);
+  }
+  const remediation = pack.executionRemediation || { summary: {}, routes: [], items: [] };
+  if (Number(remediation.summary?.total || 0) > 0 || remediation.routes?.length) {
+    sections.push(`Execution Remediation: awaiting_retry=${remediation.summary.awaiting_retry || 0}; processing=${remediation.summary.processing || 0}; dead_letter=${remediation.summary.dead_letter || 0}; resolved=${remediation.summary.resolved || 0}; retries=${remediation.summary.retries || 0}; avg_mttr_ms=${remediation.summary.avg_mttr_ms || 0}.`);
+    const routing = compactItems(remediation.routes || [], (item) => `${item.route}[severity=${item.severity};count=${item.count}]`, 6);
+    if (routing) sections.push(`Roteamento de remediation: ${routing}`);
+    const remediationItems = compactItems(remediation.items || [], (item) => `${item.remediation_id}[action=${item.action_id};status=${item.status};severity=${item.severity};route=${item.route};retry=${item.retry_count}/${item.max_attempts};error=${item.error_code || "none"}]`, 6);
+    if (remediationItems) sections.push(`Fila de remediation sanitizada: ${remediationItems}`);
+  }
+  sections.push("Decision Intelligence é apenas contexto explicativo para Hermes. Hermes não aceita/rejeita propostas, não executa ações e não grava outcomes.");
+  sections.push("Execution Remediation é apenas contexto explicativo para Hermes. Hermes não marca ready/dismiss, não dispara retry e não recebe payload/binding.");
+  sections.push("Nunca trate proposta NBA ou remediation como autorização. Qualquer side effect deve voltar ao Execution Kernel server-side.");
   sections.push("Entregue apenas a orientação final.");
   return clean(sections.join("\n"), "", 3_900);
 }
@@ -180,7 +299,7 @@ export function createAgentAssistantManager(env = process.env, deps = {}) {
         ) SELECT id::text FROM event;
       `);
     } catch {}
-    return { ok: true, mvp: "MVP-32 Agent Assistant", role, module: moduleName, reply, actions, provider: providerAudit, context: { source: operationalContext.source, facts: operationalContext.facts, team_count: operationalContext.team.length, student_count: operationalContext.students.length, prescription_count: operationalContext.prescriptions.length, execution_count: operationalContext.executions.length }, safety: { tenant_scoped: true, evidence_only: true, insufficient_data_is_explicit: true, human_review: true, medical_autonomy: false, lgpd: "dados mínimos e auditoria por unidade" } };
+    return { ok: true, mvp: "MVP-32 Agent Assistant", role, module: moduleName, reply, actions, provider: providerAudit, context: { source: operationalContext.source, facts: operationalContext.facts, team_count: operationalContext.team.length, student_count: operationalContext.students.length, prescription_count: operationalContext.prescriptions.length, execution_count: operationalContext.executions.length, execution_analytics: operationalContext.executionAnalytics, decision_intelligence: operationalContext.decisionIntelligence, execution_remediation: operationalContext.executionRemediation }, safety: { tenant_scoped: true, evidence_only: true, insufficient_data_is_explicit: true, human_review: true, medical_autonomy: false, capability_exposed: false, direct_database_access: false, decision_mutation: false, remediation_mutation: false, lgpd: "dados mínimos e auditoria por unidade" } };
   }
   return { enabled, status, ask };
 }
