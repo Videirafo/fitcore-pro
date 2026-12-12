@@ -9,7 +9,7 @@ Este repositório adota **Programação Vibe + Videira Master Context** como pad
 Ideia → pesquisa → usuário → requisito → arquitetura → UX → regras → tarefas → implementação → testes → segurança → review → preview/QA → produção → métricas → iteração.
 
 Por funcionalidade:
-**Ler → Compreender → Planejar → Implementar → Testar → Revisar → Corrigir → Commit → Atualizar documentação.**
+**Inspecionar → Diagnosticar → Planejar → Abrir ou vincular uma issue → Criar uma branch dedicada → Implementar → Testar → Atualizar a documentação → Fazer commit → Abrir a PR vinculada à issue → Revisar e corrigir → Validar as verificações aplicáveis → Integrar → Acompanhar a entrega.**
 
 ## Fontes de verdade
 - `docs/00-MAPA-DO-PROJETO.md`
