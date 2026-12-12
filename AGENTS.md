@@ -170,3 +170,11 @@ Any intentional brand change requires its own Issue, owner approval, regression-
 
 ## Agentes em paralelo — contrato obrigatório
 Quando uma tarefa for realmente paralelizável, seguir [docs/PARALLEL_AGENTS.md](docs/PARALLEL_AGENTS.md) antes de iniciar agentes. Cada agente deve usar sua própria **Git worktree + branch**, escopo fechado de arquivos, prompt independente, commits separados e handoff verificável. O coordenador reserva arquivos compartilhados, revisa os diffs e integra um PR por vez após os gates do **SHA exato**. Para criar três worktrees locais em um clone limpo, usar `bash scripts/setup-parallel-worktrees.sh issue-N`. O script é apenas preparação; não inicia IA, não faz push, merge ou deploy. Não criar worktrees na VPS de produção. Não modificar a branch principal ou liberar sem autorização explícita; as proteções anteriores deste documento continuam obrigatórias.
+
+
+## Shared release policy (C01-C12)
+
+For relevant work, consult the reviewed HyperVideiraSkill policy pinned at:
+https://github.com/Videirafo/hypervideira-skill/blob/ba831c71b3eaa2b4a9c678b51e200c21461c8784/docs/portfolio-policy.md
+
+Apply applicable gates and collect revision-bound evidence; mark unknown or non-applicable controls explicitly. A policy reference is not proof of legal compliance or runtime behavior. Review health-related data, access controls, subscriptions and consent. Preserve existing instructions and tenant boundaries; no production release or paid service is authorized by this document.
